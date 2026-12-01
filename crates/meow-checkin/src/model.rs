@@ -41,6 +41,12 @@ pub struct Task {
     pub proxy_policy: Option<String>,
     /// Local time of the daily run, minutes after midnight.
     pub minute_of_day: u16,
+    /// Optional end of the day's random window: the run happens at a
+    /// minute in `minute_of_day..=schedule_end_minute`, the same one for
+    /// this task and day (a restart does not move it). `None`: exactly
+    /// `minute_of_day`.
+    #[serde(default)]
+    pub schedule_end_minute: Option<u16>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -63,6 +69,26 @@ impl Task {
 
     pub fn variable(&self, name: &str) -> Option<&VariableDef> {
         self.variables.iter().find(|v| v.name == name)
+    }
+
+    /// The minute today's run is due: the fixed minute, or one drawn from
+    /// the day's window. The draw depends only on the task and the day, so
+    /// the time holds still while the app runs and across restarts.
+    pub fn due_minute(&self, day: &str) -> u16 {
+        let Some(end) = self.schedule_end_minute else {
+            return self.minute_of_day;
+        };
+        let end = end.max(self.minute_of_day);
+        let span = u64::from(end - self.minute_of_day) + 1;
+        if span <= 1 {
+            return self.minute_of_day;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in self.id.as_bytes().iter().chain(day.as_bytes()) {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.minute_of_day + (h % span) as u16
     }
 }
 
@@ -231,6 +257,7 @@ pub struct TaskView {
     /// As stored: kept while `access` is `direct`, where it is not used.
     pub policy: Option<String>,
     pub minute_of_day: u16,
+    pub schedule_end_minute: Option<u16>,
     pub enabled: bool,
     pub subscription_id: Option<String>,
     pub steps: Vec<Step>,

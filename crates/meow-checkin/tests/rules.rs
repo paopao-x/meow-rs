@@ -73,6 +73,31 @@ fn a_rule_reads_as_the_format_says() {
 }
 
 #[test]
+fn a_rule_carries_its_random_window() {
+    let text = json!({
+        "paopao_checkin_rule": 1,
+        "name": "a",
+        "home": "https://main.example.com/user",
+        "minute_of_day": 510,
+        "schedule_end_minute": 540,
+        "steps": [],
+    })
+    .to_string();
+    let rule = rule::read_rule(&text).unwrap();
+    assert_eq!(rule.schedule_end_minute, Some(540));
+    let bad = json!({
+        "paopao_checkin_rule": 1,
+        "name": "a",
+        "home": "https://main.example.com/user",
+        "minute_of_day": 510,
+        "schedule_end_minute": 500,
+        "steps": [],
+    })
+    .to_string();
+    assert_eq!(rule::read_rule(&bad).unwrap_err().kind, ErrorKind::Invalid);
+}
+
+#[test]
 fn the_link_and_the_text_carry_the_same_rule() {
     let text = sample().to_string();
     for encoder in [

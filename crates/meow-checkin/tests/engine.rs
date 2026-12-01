@@ -1055,6 +1055,70 @@ fn scheduled_rig_task(r: &Rig, minute: u16) -> String {
     id
 }
 
+#[test]
+fn a_random_window_draws_one_minute_per_task_and_day() {
+    use meow_checkin::model::Task;
+    let task = Task {
+        id: "t1".to_string(),
+        name: "a".to_string(),
+        home: HOME.to_string(),
+        access: Access::Direct,
+        proxy_policy: None,
+        minute_of_day: 510,
+        schedule_end_minute: Some(540),
+        enabled: true,
+        subscription_id: None,
+        steps: Vec::new(),
+        variables: Vec::new(),
+    };
+    let drawn = task.due_minute("2026-10-12");
+    assert!((510..=540).contains(&drawn), "drawn {drawn}");
+    // The same task and day: the same minute (a restart cannot move it).
+    assert_eq!(drawn, task.due_minute("2026-10-12"));
+    // No window: exactly the saved time.
+    let fixed = Task {
+        schedule_end_minute: None,
+        ..task.clone()
+    };
+    assert_eq!(fixed.due_minute("2026-10-12"), 510);
+    // An empty window is the fixed time too.
+    let single = Task {
+        schedule_end_minute: Some(510),
+        ..task
+    };
+    assert_eq!(single.due_minute("2026-10-12"), 510);
+}
+
+#[tokio::test]
+async fn a_window_runs_inside_it_and_once() {
+    let clock = FakeClock::at(datetime!(2026-10-12 08:00:00 +8));
+    let r = rig_with(clock.shared(), quick_config(), |_| Reply::json(200, "{}")).await;
+    let id = scheduled_rig_task(&r, 510);
+    r.engine
+        .update_task(&id, &json!({"schedule_end_minute": 540}), false)
+        .unwrap();
+    // Before every minute of the window.
+    clock.set(datetime!(2026-10-12 08:29:59 +8));
+    assert!(r.engine.tick().is_empty());
+    // Past its last minute: due, as a run inside the window.
+    clock.set(datetime!(2026-10-12 09:01:00 +8));
+    assert_eq!(r.engine.tick(), std::slice::from_ref(&id));
+    assert!(r.engine.tick().is_empty());
+    r.engine.run_pending().await;
+    assert_eq!(
+        run_of(&r.engine.snapshot(false), &id).trigger,
+        Trigger::Scheduled
+    );
+    // A window that ends before it starts is refused.
+    let bad = r
+        .engine
+        .update_task(&id, &json!({"schedule_end_minute": 500}), false)
+        .unwrap_err();
+    assert_eq!(bad.kind, ErrorKind::Invalid);
+    let view = r.engine.snapshot(false);
+    assert_eq!(view.tasks[0].schedule_end_minute, Some(540));
+}
+
 #[tokio::test]
 async fn the_daily_run_happens_once_when_its_time_comes() {
     // 08:00 local (UTC+8); the task is for 08:30.

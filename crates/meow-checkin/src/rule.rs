@@ -99,6 +99,11 @@ fn is_reference_only(value: &str) -> bool {
         .is_some_and(vars::is_valid_name)
 }
 
+/// A field out of range, checked against another field.
+pub fn wrong_field(field: &str) -> CheckinError {
+    wrong(field)
+}
+
 fn wrong(field: &str) -> CheckinError {
     CheckinError::invalid(format!("「{field}」的内容格式不对。"))
 }
@@ -197,6 +202,18 @@ impl Reader {
             None => Ok(None),
             Some(m) if m <= MINUTE_MAX => Ok(Some(m as u16)),
             Some(_) => Err(wrong("minute_of_day")),
+        }
+    }
+
+    /// `Some(None)`: present and null (the fixed time again).
+    pub fn schedule_end_minute(obj: &Map<String, Value>) -> Result<Option<Option<u16>>> {
+        match obj.get("schedule_end_minute") {
+            None => Ok(None),
+            Some(Value::Null) => Ok(Some(None)),
+            Some(_) => match Self::integer(obj, "schedule_end_minute")? {
+                Some(m) if m <= MINUTE_MAX => Ok(Some(Some(m as u16))),
+                _ => Err(wrong("schedule_end_minute")),
+            },
         }
     }
 
@@ -545,6 +562,7 @@ pub struct ParsedRule {
     pub home: String,
     pub access: Access,
     pub minute_of_day: u16,
+    pub schedule_end_minute: Option<u16>,
     pub steps: Vec<Step>,
     pub variables: Vec<VariableDef>,
     pub warnings: Vec<RuleWarning>,
@@ -606,6 +624,7 @@ pub fn read_rule(text: &str) -> Result<ParsedRule> {
             "home",
             "access",
             "minute_of_day",
+            "schedule_end_minute",
             "variables",
             "steps",
         ],
@@ -618,6 +637,10 @@ pub fn read_rule(text: &str) -> Result<ParsedRule> {
         .unwrap_or_else(|| home_host.clone());
     let access = Reader::access(&obj)?.unwrap_or_default();
     let minute_of_day = Reader::minute_of_day(&obj)?.unwrap_or(DEFAULT_MINUTE);
+    let schedule_end_minute = Reader::schedule_end_minute(&obj)?.flatten();
+    if schedule_end_minute.is_some_and(|end| end < minute_of_day) {
+        return Err(wrong("schedule_end_minute"));
+    }
     let mut variables = reader.variables(&obj)?;
     let mut steps = reader.steps(&obj)?;
     for step in &mut steps {
@@ -747,6 +770,7 @@ pub fn read_rule(text: &str) -> Result<ParsedRule> {
         home,
         access,
         minute_of_day,
+        schedule_end_minute,
         steps,
         variables,
         warnings,
@@ -784,6 +808,8 @@ struct RuleOut<'a> {
     home: &'a str,
     access: Access,
     minute_of_day: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule_end_minute: Option<u16>,
     variables: &'a [VariableDef],
     steps: Vec<StepOut<'a>>,
 }
@@ -852,6 +878,7 @@ pub fn export_rule(task: &Task) -> Result<RuleExport> {
         home: &task.home,
         access: task.access,
         minute_of_day: task.minute_of_day,
+        schedule_end_minute: task.schedule_end_minute,
         variables: &task.variables,
         steps: task
             .steps

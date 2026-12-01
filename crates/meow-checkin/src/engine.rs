@@ -182,6 +182,7 @@ fn view(task: &Task, secrets: &Secrets, reveal_manual: bool) -> TaskView {
         access: task.access,
         policy: task.proxy_policy.clone(),
         minute_of_day: task.minute_of_day,
+        schedule_end_minute: task.schedule_end_minute,
         enabled: task.enabled,
         subscription_id: task.subscription_id.clone(),
         steps: task.steps.clone(),
@@ -407,13 +408,19 @@ impl Engine {
                 "任务数量已到上限（{TASKS_MAX} 个）。"
             )));
         }
+        let minute_of_day = Reader::minute_of_day(obj)?.unwrap_or(DEFAULT_MINUTE);
+        let schedule_end_minute = Reader::schedule_end_minute(obj)?.flatten();
+        if schedule_end_minute.is_some_and(|end| end < minute_of_day) {
+            return Err(crate::rule::wrong_field("schedule_end_minute"));
+        }
         let task = Task {
             id: new_id('t', |id| st.tasks.iter().any(|t| t.id == id)),
             name: Reader::name(obj)?.filter(|n| !n.is_empty()).unwrap_or(host),
             home,
             access: Reader::access(obj)?.unwrap_or_default(),
             proxy_policy: Reader::policy(obj)?.flatten(),
-            minute_of_day: Reader::minute_of_day(obj)?.unwrap_or(DEFAULT_MINUTE),
+            minute_of_day,
+            schedule_end_minute,
             enabled: Reader::enabled(obj)?.unwrap_or(false),
             subscription_id: Reader::subscription_id(obj)?.flatten(),
             steps: Vec::new(),
@@ -439,10 +446,16 @@ impl Engine {
         let access = Reader::access(obj)?;
         let policy = Reader::policy(obj)?;
         let minute = Reader::minute_of_day(obj)?;
+        let schedule_end = Reader::schedule_end_minute(obj)?;
         let enabled = Reader::enabled(obj)?;
         let subscription = Reader::subscription_id(obj)?;
         let mut st = self.state.lock();
         let task = st.task_mut(id)?;
+        let window_end = schedule_end.unwrap_or(task.schedule_end_minute);
+        let window_start = minute.unwrap_or(task.minute_of_day);
+        if window_end.is_some_and(|end| end < window_start) {
+            return Err(crate::rule::wrong_field("schedule_end_minute"));
+        }
         if let Some(name) = name.filter(|n| !n.is_empty()) {
             task.name = name;
         }
@@ -475,6 +488,9 @@ impl Engine {
         }
         if let Some(minute) = minute {
             task.minute_of_day = minute;
+        }
+        if let Some(end) = schedule_end {
+            task.schedule_end_minute = end;
         }
         if let Some(enabled) = enabled {
             task.enabled = enabled;
@@ -784,6 +800,7 @@ impl Engine {
             // Names of this core's own lines: a rule carries none.
             proxy_policy: None,
             minute_of_day: parsed.minute_of_day,
+            schedule_end_minute: parsed.schedule_end_minute,
             // The user looks at it, logs in, and switches it on.
             enabled: false,
             subscription_id: None,
@@ -848,9 +865,7 @@ impl Engine {
         let ids: Vec<String> = st
             .tasks
             .iter()
-            .filter(|t| {
-                t.enabled && !t.steps.is_empty() && unfilled(t, &st.secrets).is_empty()
-            })
+            .filter(|t| t.enabled && !t.steps.is_empty() && unfilled(t, &st.secrets).is_empty())
             .map(|t| t.id.clone())
             .collect();
         let mut queued = 0;
@@ -888,7 +903,7 @@ impl Engine {
             .filter(|t| {
                 t.enabled
                     && !t.steps.is_empty()
-                    && now.minute >= t.minute_of_day
+                    && now.minute >= t.due_minute(&now.day)
                     && !is_done(&st.done, &t.id, &now.day)
                     && st.running.as_deref() != Some(t.id.as_str())
                     && !st
@@ -900,7 +915,7 @@ impl Engine {
             .map(|t| {
                 // Was the time already past when the core started? Then
                 // this is the run it missed.
-                let late = i64::from(now.minute - t.minute_of_day) * 60;
+                let late = i64::from(now.minute - t.due_minute(&now.day)) * 60;
                 let due_at = now.utc - time::Duration::seconds(late + i64::from(now.utc.second()));
                 let trigger = if due_at < self.started_at {
                     Trigger::CatchUp
