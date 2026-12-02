@@ -1066,7 +1066,7 @@ impl Engine {
                 if !exists {
                     break;
                 }
-                let result = if stopped {
+                let result = if stopped || matches!(step, Step::Api(s) if !s.enabled) {
                     StepResult::new(step.id(), StepStatus::Skipped, "")
                 } else {
                     match step {

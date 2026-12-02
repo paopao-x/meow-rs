@@ -104,6 +104,10 @@ pub fn wrong_field(field: &str) -> CheckinError {
     wrong(field)
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 fn wrong(field: &str) -> CheckinError {
     CheckinError::invalid(format!("「{field}」的内容格式不对。"))
 }
@@ -332,6 +336,7 @@ impl Reader {
                     Some(s) if (100..=599).contains(&s) => Some(s as u16),
                     Some(_) => return Err(wrong("recorded_status")),
                 };
+                let enabled = Self::boolean(obj, "enabled")?.unwrap_or(true);
                 let recorded_content_type = Self::string(obj, "recorded_content_type")?
                     .map(|s| truncate_chars(&s, 200))
                     .filter(|s| !s.is_empty());
@@ -343,6 +348,7 @@ impl Reader {
                     headers,
                     body,
                     body_base64,
+                    enabled,
                     page,
                     recorded_status,
                     recorded_content_type,
@@ -824,6 +830,8 @@ enum StepOut<'a> {
         headers: &'a BTreeMap<String, String>,
         body: Option<&'a str>,
         body_base64: bool,
+        #[serde(skip_serializing_if = "is_true")]
+        enabled: bool,
         page: &'a str,
         recorded_status: Option<u16>,
         recorded_content_type: Option<&'a str>,
@@ -891,6 +899,7 @@ pub fn export_rule(task: &Task) -> Result<RuleExport> {
                     headers: &s.headers,
                     body: s.body.as_deref(),
                     body_base64: s.body_base64,
+                    enabled: s.enabled,
                     page: &s.page,
                     recorded_status: s.recorded_status,
                     recorded_content_type: s.recorded_content_type.as_deref(),

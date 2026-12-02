@@ -26,6 +26,14 @@ impl Access {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One site's daily check-in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
@@ -123,6 +131,9 @@ pub struct ApiStep {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    /// Off: the step stays in the task but the run skips it.
+    #[serde(default = "yes", skip_serializing_if = "is_false")]
+    pub enabled: bool,
     pub method: String,
     pub url: String,
     /// Lower-case names.

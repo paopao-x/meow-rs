@@ -564,6 +564,7 @@ mod tests {
                 .collect(),
             body: body.map(str::to_string),
             body_base64: false,
+            enabled: true,
             page: "https://main.example.com/user#top".into(),
             recorded_status: Some(200),
             recorded_content_type: Some("application/json".into()),
