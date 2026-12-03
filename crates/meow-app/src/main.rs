@@ -621,13 +621,20 @@ fn run_application_inner(
         return Ok(());
     }
 
-    // Run the async runtime
+    // Run the async runtime. The blocking pool is for OS calls (route
+    // tables, iface counters, geodata rebuild); a cap keeps a burst from
+    // sizing it for the rest of the process's life.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .max_blocking_threads(32)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
         .build()?;
 
     runtime.block_on(async move {
-        #[cfg(all(feature = "listener-tun", not(any(target_os = "android", target_os = "ios"))))]
+        #[cfg(all(
+            feature = "listener-tun",
+            not(any(target_os = "android", target_os = "ios"))
+        ))]
         let _system_dns = meow_listener::tun::SystemDnsMonitor::start()?;
         let early_binding: EarlyOutboundBinding;
         // --config-string replaces the config file as the source (mihomo

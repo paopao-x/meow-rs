@@ -12,11 +12,9 @@
 use crate::network::Network;
 use std::net::SocketAddr;
 
-/// `true` on platforms with a real [`find_process`] implementation
-/// (Linux / macOS / Windows / Android); `false` where it is a stub that always
-/// returns `None`. Rule types use this to gate `should_find_process`
-/// demands and `never_matches` deadness — keep the cfg set in sync with
-/// the `platform` modules below when porting to a new OS.
+/// `true` on platforms where process rules are live (Linux / macOS /
+/// Windows / Android). Rule types use this to gate `should_find_process`
+/// demands and `never_matches` deadness.
 pub const PROCESS_LOOKUP_SUPPORTED: bool = cfg!(any(
     target_os = "linux",
     target_os = "macos",
