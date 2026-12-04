@@ -3,8 +3,8 @@ use dashmap::DashMap;
 use meow_common::atomic::AtomicU;
 use meow_common::{with_dial_timeout, Metadata, ProxyPacketConn};
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -135,6 +135,15 @@ async fn dial_tracked_udp_conn(
         route,
         chains,
     } = target;
+    use meow_common::AdapterType;
+    let route_class = match adapter.adapter_type() {
+        AdapterType::Direct | AdapterType::Compatible => crate::statistics::RouteClass::Direct,
+        AdapterType::Reject
+        | AdapterType::RejectDrop
+        | AdapterType::Pass
+        | AdapterType::PassRule => crate::statistics::RouteClass::Unknown,
+        _ => crate::statistics::RouteClass::Proxy,
+    };
     if !adapter.support_udp() {
         return Err(meow_common::MeowError::NotSupported(format!(
             "UDP unavailable via {} (udp:false); select a node with udp:true or configure an explicit REJECT fallback",
@@ -153,6 +162,7 @@ async fn dial_tracked_udp_conn(
         (Some(id), counters)
     };
     // This guard also owns registration while the dial is pending or fails.
+    counters.set_route(route_class);
     let registration = UdpRegistration {
         stats: Arc::clone(&tunnel.stats),
         counters,
@@ -541,8 +551,8 @@ mod tests {
     };
     use smol_str::SmolStr;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     fn mk_tunnel() -> Tunnel {
         let resolver = Arc::new(meow_dns::Resolver::new(
@@ -755,10 +765,11 @@ proxy-groups:
         }
         let kept = history.delta(0);
         assert_eq!(kept.kept, vec![5, 6]);
-        assert!(kept
-            .changed
-            .iter()
-            .all(|row| row.metadata.network == Network::Udp && row.upload == 1));
+        assert!(
+            kept.changed
+                .iter()
+                .all(|row| row.metadata.network == Network::Udp && row.upload == 1)
+        );
         history.set_limit(1);
         assert_eq!(history.len(), 1);
         assert_eq!(

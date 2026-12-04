@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use smallvec::SmallVec;
 use smol_str::SmolStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
@@ -67,6 +67,7 @@ impl Default for RuleMatchCounters {
 pub struct ConnCounters {
     pub upload: AtomicI,
     pub download: AtomicI,
+    route: AtomicU8,
     // Stored in the existing Arc so cancellation adds no setup allocation.
     closed: AtomicBool,
     close_notify: tokio::sync::Notify,
@@ -76,7 +77,34 @@ pub struct ConnCounters {
     dial: OnceLock<Arc<meow_common::outbound_balance::DialScope>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RouteClass {
+    Unknown = 0,
+    Direct = 1,
+    Proxy = 2,
+}
+
+impl RouteClass {
+    fn from_byte(value: u8) -> Self {
+        match value {
+            1 => Self::Direct,
+            2 => Self::Proxy,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 impl ConnCounters {
+    /// Set once after routing picks the outbound and before the first relay byte.
+    pub fn set_route(&self, route: RouteClass) {
+        self.route.store(route as u8, Ordering::Release);
+    }
+
+    fn route(&self) -> RouteClass {
+        RouteClass::from_byte(self.route.load(Ordering::Acquire))
+    }
+
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.close_notify.notify_waiters();
@@ -189,14 +217,47 @@ struct TrafficSnapshot {
     download_total: Int,
 }
 
+#[derive(Default)]
+struct RouteCounter {
+    upload: AtomicI,
+    download: AtomicI,
+}
+
+/// Cumulative route-class totals, all covering the same relayed bytes as the
+/// legacy aggregate `/connections` counters.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteTotals {
+    pub epoch: String,
+    pub direct: RouteBytes,
+    pub proxy: RouteBytes,
+    pub unknown: RouteBytes,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteBytes {
+    pub upload: i64,
+    pub download: i64,
+}
+
+impl RouteTotals {
+    pub fn aggregate(&self) -> (i64, i64) {
+        (
+            self.direct.upload + self.proxy.upload + self.unknown.upload,
+            self.direct.download + self.proxy.download + self.unknown.download,
+        )
+    }
+}
+
 pub struct Statistics {
-    /// Cumulative relay byte totals. The only global counters the relay hot
-    /// path touches (one relaxed `fetch_add` per direction per chunk). The
-    /// sampler derives per-interval rates as deltas of consecutive
-    /// observations and never writes these counters, so no relay increment
-    /// can land on the wrong side of a `swap(0)`-style reset (issue #357).
-    upload_total: AtomicI,
-    download_total: AtomicI,
+    /// Per-route cumulative relay counters are the source of both the route
+    /// breakdown and the aggregate totals, so a serialized snapshot cannot
+    /// report a different aggregate volume from the sum of its buckets.
+    direct_total: RouteCounter,
+    proxy_total: RouteCounter,
+    unknown_total: RouteCounter,
+    route_epoch: Uuid,
     traffic: Mutex<TrafficSnapshot>,
     /// Keyed by `Uuid` (16 B Copy) — formerly `String`, which heap-allocated a
     /// 36-byte hyphenated representation per insert.  REST handlers parse the
@@ -214,8 +275,10 @@ pub struct Statistics {
 impl Statistics {
     pub fn new() -> Self {
         Self {
-            upload_total: AtomicI::new(0),
-            download_total: AtomicI::new(0),
+            direct_total: RouteCounter::default(),
+            proxy_total: RouteCounter::default(),
+            unknown_total: RouteCounter::default(),
+            route_epoch: Uuid::new_v4(),
             traffic: Mutex::new(TrafficSnapshot::default()),
             connections: DashMap::new(),
             headless_connections: OnceLock::new(),
@@ -261,12 +324,20 @@ impl Statistics {
         });
     }
 
+    fn route_counter(&self, route: RouteClass) -> &RouteCounter {
+        match route {
+            RouteClass::Direct => &self.direct_total,
+            RouteClass::Proxy => &self.proxy_total,
+            RouteClass::Unknown => &self.unknown_total,
+        }
+    }
+
     pub fn add_upload(&self, n: Int) {
-        self.upload_total.fetch_add(n, Ordering::Relaxed);
+        self.unknown_total.upload.fetch_add(n, Ordering::Relaxed);
     }
 
     pub fn add_download(&self, n: Int) {
-        self.download_total.fetch_add(n, Ordering::Relaxed);
+        self.unknown_total.download.fetch_add(n, Ordering::Relaxed);
     }
 
     /// Per-chunk relay accounting: two relaxed atomic adds, no map lookup.
@@ -274,7 +345,9 @@ impl Statistics {
     /// [`Self::connection_counters`] (or `ConnectionGuard::counters`).
     pub fn record_upload(&self, counters: &ConnCounters, n: Int) {
         counters.upload.fetch_add(n, Ordering::Relaxed);
-        self.add_upload(n);
+        self.route_counter(counters.route())
+            .upload
+            .fetch_add(n, Ordering::Relaxed);
         // PaoPao: the connection's share of its outbound interface.
         if let Some(scope) = counters.dial.get() {
             scope.add_upload(u64::try_from(n).unwrap_or(0));
@@ -284,9 +357,26 @@ impl Statistics {
     /// See [`Self::record_upload`].
     pub fn record_download(&self, counters: &ConnCounters, n: Int) {
         counters.download.fetch_add(n, Ordering::Relaxed);
-        self.add_download(n);
+        self.route_counter(counters.route())
+            .download
+            .fetch_add(n, Ordering::Relaxed);
         if let Some(scope) = counters.dial.get() {
             scope.add_download(u64::try_from(n).unwrap_or(0));
+        }
+    }
+
+    /// Read all route totals once. The aggregate /connections totals are
+    /// derived from these exact values in the same API response.
+    pub fn route_totals(&self) -> RouteTotals {
+        let bytes = |counter: &RouteCounter| RouteBytes {
+            upload: i64::from(counter.upload.load(Ordering::Relaxed)),
+            download: i64::from(counter.download.load(Ordering::Relaxed)),
+        };
+        RouteTotals {
+            epoch: self.route_epoch.to_string(),
+            direct: bytes(&self.direct_total),
+            proxy: bytes(&self.proxy_total),
+            unknown: bytes(&self.unknown_total),
         }
     }
 
@@ -310,8 +400,7 @@ impl Statistics {
     /// if the load observed it, the next one otherwise.
     pub fn sample_traffic(&self) {
         let mut snap = self.traffic.lock();
-        let upload = self.upload_total.load(Ordering::Relaxed);
-        let download = self.download_total.load(Ordering::Relaxed);
+        let (upload, download) = self.snapshot();
         snap.upload_rate = upload - snap.upload_total;
         snap.download_rate = download - snap.download_total;
         snap.upload_total = upload;
@@ -408,9 +497,11 @@ impl Statistics {
     /// lock, no split between sampled and unsampled parts — so the values are
     /// exact and monotonic per direction.
     pub fn snapshot(&self) -> (Int, Int) {
+        let totals = self.route_totals();
+        let (up, down) = totals.aggregate();
         (
-            self.upload_total.load(Ordering::Relaxed),
-            self.download_total.load(Ordering::Relaxed),
+            Int::try_from(up).unwrap_or(Int::MAX),
+            Int::try_from(down).unwrap_or(Int::MAX),
         )
     }
 
@@ -621,6 +712,64 @@ mod outbound_interface_tests {
         let snap = balancer.snapshot(std::time::Instant::now());
         assert_eq!(snap.interfaces[1].connections, 0);
         assert_eq!(snap.interfaces[1].download, 30);
+    }
+}
+
+#[cfg(test)]
+mod route_total_tests {
+    use super::*;
+
+    #[test]
+    fn route_totals_match_aggregate_and_survive_connection_history_clear() {
+        let stats = Statistics::new();
+        let epoch = stats.route_totals().epoch;
+        let (_, direct) = stats.track_connection_with_counters(
+            Metadata::default(),
+            "MATCH".into(),
+            "".into(),
+            smallvec::smallvec![Arc::from("DIRECT")],
+        );
+        direct.set_route(RouteClass::Direct);
+        stats.record_upload(&direct, 11);
+        stats.record_download(&direct, 17);
+
+        let (_, proxy) = stats.track_connection_with_counters(
+            Metadata::default(),
+            "MATCH".into(),
+            "".into(),
+            smallvec::smallvec![Arc::from("node")],
+        );
+        proxy.set_route(RouteClass::Proxy);
+        stats.record_upload(&proxy, 23);
+        stats.record_download(&proxy, 29);
+
+        let totals = stats.route_totals();
+        assert_eq!((totals.direct.upload, totals.direct.download), (11, 17));
+        assert_eq!((totals.proxy.upload, totals.proxy.download), (23, 29));
+        assert_eq!((totals.unknown.upload, totals.unknown.download), (0, 0));
+        assert_eq!(stats.snapshot(), (34, 46));
+        assert_eq!(totals.aggregate(), (34, 46));
+        assert_eq!(totals.epoch, epoch);
+
+        stats.history().clear();
+        assert_eq!(stats.route_totals().epoch, epoch);
+        assert_eq!(stats.snapshot(), (34, 46));
+    }
+
+    #[test]
+    fn unclassified_bytes_are_preserved_in_unknown_bucket() {
+        let stats = Statistics::new();
+        let (_, counters) = stats.track_connection_with_counters(
+            Metadata::default(),
+            "MATCH".into(),
+            "".into(),
+            smallvec::smallvec![],
+        );
+        stats.record_upload(&counters, 7);
+        stats.record_download(&counters, 9);
+        let totals = stats.route_totals();
+        assert_eq!((totals.unknown.upload, totals.unknown.download), (7, 9));
+        assert_eq!(stats.snapshot(), (7, 9));
     }
 }
 

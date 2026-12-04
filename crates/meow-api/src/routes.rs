@@ -833,6 +833,9 @@ struct ConnectionsResponse<'a> {
     /// PaoPao: changes whenever `GET /connections/history` would answer
     /// differently, so a reader asks for it only then.
     history_rev: u64,
+    /// Cumulative upload/download bytes by actual relay route; epoch changes
+    /// whenever this Statistics instance is replaced.
+    route_totals: meow_tunnel::statistics::RouteTotals,
     /// Serialised straight from the live table — no per-connection
     /// `serde_json::Value` tree, no cloned snapshot Vec (audit M8). The
     /// JSON shape (id/upload/download/start/chains/rule/rulePayload) comes
@@ -875,23 +878,15 @@ fn parse_connections_interval(raw: Option<&str>) -> Option<u64> {
 
 async fn connections_json(state: &AppState) -> String {
     let stats = state.tunnel.statistics();
-    let (up, down) = stats.snapshot();
+    let route_totals = stats.route_totals();
+    let (upload, download) = route_totals.aggregate();
     let memory = read_rss_bytes().await;
-    #[allow(
-        clippy::unnecessary_cast,
-        reason = "no-op on 64-bit; widens i32 on targets without 64-bit atomics"
-    )]
-    let upload = up as i64;
-    #[allow(
-        clippy::unnecessary_cast,
-        reason = "no-op on 64-bit; widens i32 on targets without 64-bit atomics"
-    )]
-    let download = down as i64;
     serde_json::to_string(&ConnectionsResponse {
         upload_total: upload,
         download_total: download,
         memory,
         history_rev: stats.history().rev(),
+        route_totals,
         connections: stats.active_connections_view(),
     })
     .unwrap_or_else(|_| {
@@ -934,6 +929,33 @@ async fn get_connections(
 
     let body = connections_json(&state).await;
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+#[cfg(test)]
+mod connection_route_totals_tests {
+    use super::*;
+
+    #[test]
+    fn connections_response_keeps_aggregate_and_route_totals_together() {
+        let stats = meow_tunnel::Statistics::new();
+        let route_totals = stats.route_totals();
+        let (upload_total, download_total) = route_totals.aggregate();
+        let value = serde_json::to_value(ConnectionsResponse {
+            upload_total,
+            download_total,
+            memory: 0,
+            history_rev: 0,
+            route_totals,
+            connections: stats.active_connections_view(),
+        })
+        .unwrap();
+        assert_eq!(value["routeTotals"]["direct"]["upload"], 0);
+        assert_eq!(value["routeTotals"]["proxy"]["download"], 0);
+        assert_eq!(value["routeTotals"]["unknown"]["upload"], 0);
+        assert!(value["routeTotals"]["epoch"].as_str().is_some());
+        assert_eq!(value["uploadTotal"], 0);
+        assert_eq!(value["downloadTotal"], 0);
+    }
 }
 
 #[derive(Deserialize)]

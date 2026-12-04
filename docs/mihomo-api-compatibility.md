@@ -24,7 +24,7 @@ Status meanings:
 | `GET /group[/{name}]` | Compatible | Lists and returns groups only. |
 | `GET /group/{name}/delay` | Compatible | Unfixes automatic groups before the batch probe. |
 | `GET /traffic` | Compatible | HTTP newline-delimited JSON and WebSocket, including current and total counters. |
-| `GET /connections` | Partial | HTTP snapshot and WebSocket interval mode are implemented; UDP sessions are not tracked. |
+| `GET /connections` | Partial | HTTP snapshot and WebSocket interval mode are implemented; `routeTotals` is a meow-rs extension with per-Statistics epoch and cumulative relayed bytes grouped by actual direct/proxy/unknown outbound. UDP sessions are tracked; see route-total contract below. |
 | `DELETE /connections[/{id}]` | Compatible | Closes one or all tracked connections. |
 | `GET /logs` | Compatible | HTTP/WebSocket and plain/structured formats are supported. |
 | `GET /memory` | Compatible | HTTP/WebSocket; each client starts with the mihomo-compatible zero frame. |
@@ -43,6 +43,32 @@ Authentication matches mihomo: ordinary HTTP requires the exact
 `Authorization: Bearer <secret>` scheme, while WebSocket upgrades may instead
 use `?token=<secret>`. Authentication failures use
 `{"message":"Unauthorized"}`.
+
+### `GET /connections` route-total extension
+
+Each HTTP response and WebSocket snapshot may include `routeTotals`:
+
+```json
+{
+  "epoch": "<statistics-instance-id>",
+  "direct": {"upload": 0, "download": 0},
+  "proxy": {"upload": 0, "download": 0},
+  "unknown": {"upload": 0, "download": 0}
+}
+```
+
+The three route buckets are cumulative for the lifetime of the current
+statistics instance. `uploadTotal` and `downloadTotal` are the corresponding
+sums of those buckets and cover the same relay-accounted bytes. Direct
+includes flows whose resolved terminal adapter is `DIRECT`, `COMPATIBLE`, or a
+direct group member; proxy includes proxied adapters/chains; bytes without a
+resolved route are retained in `unknown`. The `epoch` identifies the counter
+instance, allowing clients to discard stale baselines after a core replacement.
+A history clear does not reset these counters. Clients compute deltas between
+polls; as with existing daily totals, a delta spanning local midnight is
+assigned to the local day of the later poll. Older cores omit `routeTotals` and
+remain compatible; clients must not infer this split from bounded connection
+history.
 
 ## Deliberate gaps
 

@@ -1,5 +1,5 @@
 use crate::relay::{copy_bidirectional_buf_tracked, RELAY_BUF_SIZE};
-use crate::statistics::Statistics;
+use crate::statistics::{RouteClass, Statistics};
 use crate::tunnel::{ResolvedTarget, TunnelInner};
 use meow_common::{with_dial_timeout, Metadata, ProxyAdapter, ProxyConn};
 use smallvec::{smallvec, SmallVec};
@@ -51,6 +51,47 @@ pub fn resolved_chain(top: &dyn ProxyAdapter, metadata: &Metadata) -> SmallVec<[
     names.into_iter().rev().collect()
 }
 
+/// Classify by the terminal adapter selected through nested groups. Direct
+/// adapters (including COMPATIBLE) are direct even if a proxy group selected
+/// them; relay/proxy leaves are proxy traffic. Rejects never relay bytes.
+pub fn resolved_route_class(top: &dyn ProxyAdapter, metadata: &Metadata) -> RouteClass {
+    use meow_common::AdapterType;
+    const MAX_HOPS: usize = 16;
+    fn classify(kind: AdapterType) -> RouteClass {
+        match kind {
+            AdapterType::Direct | AdapterType::Compatible => RouteClass::Direct,
+            AdapterType::Reject
+            | AdapterType::RejectDrop
+            | AdapterType::Pass
+            | AdapterType::PassRule => RouteClass::Unknown,
+            _ => RouteClass::Proxy,
+        }
+    }
+    let top_type = top.adapter_type();
+    if matches!(top_type, AdapterType::Direct | AdapterType::Compatible) {
+        return RouteClass::Direct;
+    }
+    if matches!(
+        top_type,
+        AdapterType::Reject
+            | AdapterType::RejectDrop
+            | AdapterType::Pass
+            | AdapterType::PassRule
+    ) {
+        return RouteClass::Unknown;
+    }
+    let mut terminal_type = top_type;
+    let mut next = top.unwrap_proxy(metadata, false);
+    for _ in 0..MAX_HOPS {
+        let Some(proxy) = next else {
+            return classify(terminal_type);
+        };
+        terminal_type = proxy.adapter_type();
+        next = proxy.unwrap_proxy(metadata, false);
+    }
+    RouteClass::Unknown
+}
+
 impl<'a> ConnectionGuard<'a> {
     /// [`track_named`](Self::track_named) with the whole resolved chain,
     /// worked out only when the API will show it.
@@ -61,7 +102,9 @@ impl<'a> ConnectionGuard<'a> {
         rule_payload: SmolStr,
         proxy: &dyn ProxyAdapter,
     ) -> Self {
+        let route = resolved_route_class(proxy, metadata);
         if let Some(counters) = stats.begin_headless_connection() {
+            counters.set_route(route);
             return Self {
                 stats,
                 key: ConnectionKey::Headless,
@@ -74,6 +117,7 @@ impl<'a> ConnectionGuard<'a> {
             rule_payload,
             resolved_chain(proxy, metadata),
         );
+        counters.set_route(route);
         Self {
             stats,
             key: ConnectionKey::Api(id),
@@ -642,13 +686,28 @@ mod tests {
     struct Hop {
         name: &'static str,
         next: Option<Arc<dyn meow_common::Proxy>>,
+        kind: meow_common::AdapterType,
         health: meow_common::ProxyHealth,
     }
 
     fn hop(name: &'static str, next: Option<Arc<dyn meow_common::Proxy>>) -> Arc<Hop> {
         Arc::new(Hop {
             name,
+            kind: if next.is_some() {
+                meow_common::AdapterType::Selector
+            } else {
+                meow_common::AdapterType::Direct
+            },
             next,
+            health: meow_common::ProxyHealth::new(),
+        })
+    }
+
+    fn proxy_leaf(name: &'static str) -> Arc<Hop> {
+        Arc::new(Hop {
+            name,
+            next: None,
+            kind: meow_common::AdapterType::Shadowsocks,
             health: meow_common::ProxyHealth::new(),
         })
     }
@@ -659,11 +718,7 @@ mod tests {
             self.name
         }
         fn adapter_type(&self) -> meow_common::AdapterType {
-            if self.next.is_some() {
-                meow_common::AdapterType::Selector
-            } else {
-                meow_common::AdapterType::Direct
-            }
+            self.kind
         }
         fn addr(&self) -> &str {
             ""
@@ -719,6 +774,26 @@ mod tests {
         let alone = resolved_chain(hop("DIRECT", None).as_ref(), &Metadata::default());
         assert_eq!(alone.len(), 1);
         assert_eq!(&*alone[0], "DIRECT");
+        assert_eq!(
+            resolved_route_class(policy.as_ref(), &Metadata::default()),
+            RouteClass::Direct,
+            "a group resolving to DIRECT is direct traffic",
+        );
+        let proxy = hop("proxy", Some(proxy_leaf("node")));
+        assert_eq!(
+            resolved_route_class(proxy.as_ref(), &Metadata::default()),
+            RouteClass::Proxy,
+        );
+        let compatible = Arc::new(Hop {
+            name: "COMPATIBLE",
+            next: None,
+            kind: meow_common::AdapterType::Compatible,
+            health: meow_common::ProxyHealth::new(),
+        });
+        assert_eq!(
+            resolved_route_class(compatible.as_ref(), &Metadata::default()),
+            RouteClass::Direct,
+        );
     }
 
     use super::*;
@@ -765,13 +840,16 @@ mod tests {
             tunnel.reload_routing(Default::default(), vec![], None, Default::default()),
             0
         );
-        assert!(late
-            .track(metadata(), "MATCH".into(), "".into(), smallvec![])
-            .is_none());
-        assert!(registered
-            .run_until_closed(async { "dial" })
-            .await
-            .is_none());
+        assert!(
+            late.track(metadata(), "MATCH".into(), "".into(), smallvec![])
+                .is_none()
+        );
+        assert!(
+            registered
+                .run_until_closed(async { "dial" })
+                .await
+                .is_none()
+        );
 
         let fresh = inner
             .tcp_admission()
@@ -800,10 +878,12 @@ mod tests {
             tunnel.reload_routing(Default::default(), vec![], None, Default::default()),
             1
         );
-        assert!(guard
-            .run_until_closed(async { panic!("closed headless flow started dialing") })
-            .await
-            .is_none());
+        assert!(
+            guard
+                .run_until_closed(async { panic!("closed headless flow started dialing") })
+                .await
+                .is_none()
+        );
         assert_eq!(
             tunnel.reload_routing(Default::default(), vec![], None, Default::default()),
             0
@@ -883,10 +963,12 @@ mod tests {
         let guard =
             ConnectionGuard::track(&stats, metadata(), "MATCH".into(), "".into(), smallvec![]);
         stats.close_connection(guard.id().expect("full tracking has an API ID"));
-        assert!(guard
-            .run_until_closed(async { panic!("closed connection started dialing") })
-            .await
-            .is_none());
+        assert!(
+            guard
+                .run_until_closed(async { panic!("closed connection started dialing") })
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -922,14 +1004,18 @@ mod tests {
         assert_eq!(stats.close_all_connections_counted(), 2);
         assert_eq!(stats.active_connection_count(), 0);
         assert_eq!(stats.close_all_connections_counted(), 0);
-        assert!(first
-            .run_until_closed(async { panic!("first closed connection started dialing") })
-            .await
-            .is_none());
-        assert!(second
-            .run_until_closed(async { panic!("second closed connection started dialing") })
-            .await
-            .is_none());
+        assert!(
+            first
+                .run_until_closed(async { panic!("first closed connection started dialing") })
+                .await
+                .is_none()
+        );
+        assert!(
+            second
+                .run_until_closed(async { panic!("second closed connection started dialing") })
+                .await
+                .is_none()
+        );
     }
 
     #[test]
