@@ -240,6 +240,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(
         )
         .route("/checkin/tasks/{id}/steps", put(save_steps))
         .route("/checkin/tasks/{id}/run", post(run_task))
+        .route("/checkin/tasks/{id}/runs", get(task_runs))
         .route("/checkin/tasks/{id}/rule", get(export_rule))
         // One route for the three: `POST …/variables/values` is the push,
         // and a variable may itself be called `values`.
@@ -582,6 +583,11 @@ async fn idle(socket: &mut WebSocket) -> bool {
 
 /// Click requests for the app. Holding this stream open is what "an app
 /// is attached" means: without one, click steps are `needs_app`.
+/// The task's last runs, newest first (the UI's run log history).
+async fn task_runs(Path(id): Path<String>, State(engine): Checkin) -> Response {
+    answer(engine.history(&id))
+}
+
 async fn clicks(State(engine): Checkin, MaybeWs(ws): MaybeWs) -> Response {
     let mut sub: ClickSubscription = engine.clicks().subscribe();
     if let Some(ws) = ws {

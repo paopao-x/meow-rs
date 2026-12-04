@@ -27,6 +27,7 @@ use crate::rule::{self, Reader, DEFAULT_MINUTE, USER_AGENT_MAX, VALUE_MAX, VARIA
 use crate::site;
 use crate::store::{
     is_done, mark_done, Done, Loaded, Secrets, Settings, Staged, Store, StoredValue, TaskSecrets,
+    HISTORY_PER_TASK,
 };
 use crate::vars;
 use parking_lot::Mutex;
@@ -89,11 +90,48 @@ struct Job {
     resume: bool,
 }
 
+/// A failed scheduled run that will be tried again: when, how many times
+/// already, and the local day it belongs to.
+struct Retry {
+    due: OffsetDateTime,
+    attempts: u8,
+    day: String,
+}
+
+/// Waits between the tries (first, second); no third.
+const RETRY_DELAYS: [i64; 2] = [10 * 60, 30 * 60];
+const RETRY_MAX_ATTEMPTS: u8 = RETRY_DELAYS.len() as u8;
+
+/// What a run that may be worth trying again looks like: network/DNS/HTTP
+/// failures, and not a login that expired (the app logs in for that) nor a
+/// click that waits for the app.
+fn retryable(run: &Run) -> bool {
+    run.error.is_none()
+        && run.steps.iter().any(|s| s.status == StepStatus::Failed)
+        && !run
+            .steps
+            .iter()
+            .any(|s| matches!(s.status, StepStatus::LoggedOut | StepStatus::NeedsApp))
+}
+
+/// A run that did its work: every step ok or skipped, nothing else.
+fn run_ok(run: &Run) -> bool {
+    run.error.is_none()
+        && !run.steps.is_empty()
+        && run
+            .steps
+            .iter()
+            .all(|s| matches!(s.status, StepStatus::Ok | StepStatus::Skipped))
+}
+
 struct State {
     tasks: Vec<Task>,
     settings: Settings,
     secrets: Secrets,
     runs: HashMap<String, Run>,
+    /// Newest last, at most [`HISTORY_PER_TASK`] each.
+    history: HashMap<String, Vec<Run>>,
+    retries: HashMap<String, Retry>,
     done: Done,
     queue: VecDeque<Job>,
     running: Option<String>,
@@ -250,6 +288,7 @@ impl Engine {
             settings,
             secrets,
             runs,
+            history,
             done,
         } = store.load();
         let markers = Markers::with_extra(&settings.login_paths, &settings.logged_out_texts);
@@ -267,6 +306,8 @@ impl Engine {
                 settings,
                 secrets,
                 runs,
+                history,
+                retries: HashMap::new(),
                 done,
                 queue: VecDeque::new(),
                 running: None,
@@ -278,6 +319,18 @@ impl Engine {
             started_at,
             click_seq: AtomicU64::new(0),
         })
+    }
+
+    /// The last runs of [id], newest first (an empty list when it never
+    /// ran).
+    pub fn history(&self, id: &str) -> Result<Vec<Run>> {
+        let st = self.state.lock();
+        st.task(id)?;
+        Ok(st
+            .history
+            .get(id)
+            .map(|runs| runs.iter().rev().cloned().collect())
+            .unwrap_or_default())
     }
 
     /// Starts the runner, the schedule and the watch for an app attaching.
@@ -374,7 +427,8 @@ impl Engine {
     }
 
     fn stage_runs(&self, st: &State, w: &mut Writes) {
-        w.may.push(self.store.stage_runs(&st.runs, &st.done));
+        w.may
+            .push(self.store.stage_runs(&st.runs, &st.history, &st.done));
     }
 
     /// Writes what was staged and tells the followers. Call it with the
@@ -521,6 +575,8 @@ impl Engine {
         st.tasks.retain(|t| t.id != id);
         st.queue.retain(|j| j.task_id != id);
         st.runs.remove(id);
+        st.history.remove(id);
+        st.retries.remove(id);
         st.done.remove(id);
         let had_secrets = st.secrets.remove(id).is_some();
         let mut w = Writes::default();
@@ -897,6 +953,38 @@ impl Engine {
     pub fn tick(&self) -> Vec<String> {
         let now = local_now(self.clock.as_ref());
         let mut st = self.state.lock();
+        let mut queued = Vec::new();
+        // Failed scheduled runs that are due for another try. They bypass
+        // "ran today" (the failed run already marked the day).
+        let now_utc = self.clock.now_utc();
+        let due_retries: Vec<String> = st
+            .retries
+            .iter()
+            .filter(|(_, r)| r.due <= now_utc && r.day == now.day)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due_retries {
+            st.retries.remove(&id);
+            let Some(task) = st.tasks.iter().find(|t| t.id == id) else {
+                continue;
+            };
+            if !task.enabled
+                || task.steps.is_empty()
+                || !unfilled(task, &st.secrets).is_empty()
+                || st.running.as_deref() == Some(id.as_str())
+                || st.queue.iter().any(|j| j.task_id == id)
+            {
+                continue;
+            }
+            let job = Job {
+                task_id: id.clone(),
+                trigger: Trigger::Retry,
+                resume: false,
+            };
+            if self.enqueue(&mut st, job) {
+                queued.push(id);
+            }
+        }
         let due: Vec<(String, Trigger)> = st
             .tasks
             .iter()
@@ -925,7 +1013,6 @@ impl Engine {
                 (t.id.clone(), trigger)
             })
             .collect();
-        let mut queued = Vec::new();
         for (task_id, trigger) in due {
             let job = Job {
                 task_id: task_id.clone(),
@@ -1088,6 +1175,33 @@ impl Engine {
         if st.tasks.iter().any(|t| t.id == run.task_id) {
             if counts && run.trigger != Trigger::Trial {
                 mark_done(&mut st.done, &run.task_id, &run.day);
+            }
+            let history = st.history.entry(run.task_id.clone()).or_default();
+            history.push(run.clone());
+            let over = history.len().saturating_sub(HISTORY_PER_TASK);
+            if over > 0 {
+                history.drain(..over);
+            }
+            if run_ok(&run) {
+                st.retries.remove(&run.task_id);
+            } else if retryable(&run)
+                && matches!(
+                    run.trigger,
+                    Trigger::Scheduled | Trigger::CatchUp | Trigger::Retry
+                )
+            {
+                let attempts = st.retries.get(&run.task_id).map_or(0, |r| r.attempts);
+                if attempts < RETRY_MAX_ATTEMPTS && run.day == local_now(self.clock.as_ref()).day {
+                    let delay = RETRY_DELAYS[usize::from(attempts)];
+                    st.retries.insert(
+                        run.task_id.clone(),
+                        Retry {
+                            due: self.clock.now_utc() + time::Duration::seconds(delay),
+                            attempts: attempts + 1,
+                            day: run.day.clone(),
+                        },
+                    );
+                }
             }
             st.runs.insert(run.task_id.clone(), run);
             self.stage_runs(&st, &mut w);

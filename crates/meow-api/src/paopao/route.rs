@@ -25,18 +25,18 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::{
-    Router,
     body::Body,
     extract::{ConnectInfo, Query, Request, State},
-    http::{Method, StatusCode, header},
+    http::{header, Method, StatusCode},
     response::{IntoResponse, Response},
+    Router,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 
 use super::service::Service;
-use super::store::{Store, write_atomic};
+use super::store::{write_atomic, Store};
 use super::track;
 
 /// `route.json`: where the API listens and its key.

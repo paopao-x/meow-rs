@@ -4,7 +4,7 @@
 //! |---|---|
 //! | `checkin.json` | tasks: steps, schedule, variable names and sources. No value |
 //! | `checkin-secrets.json` | variable values (cookies, tokens, what the user typed) and the webview's User-Agent, by task |
-//! | `checkin-runs.json` | the latest run of each task and the day each task last ran for the schedule |
+//! | `checkin-runs.json` | the latest run of each task, the last few runs of each, and the day each task last ran for the schedule |
 //!
 //! Every file is written whole to a scratch sibling and renamed over the
 //! old one, readable by the owner only: on unix the scratch file is
@@ -46,6 +46,9 @@ const FILES: [&str; 3] = [TASKS_FILE, SECRETS_FILE, RUNS_FILE];
 
 /// Tasks kept; the API refuses to create more, a file holding more is cut.
 pub const TASKS_MAX: usize = 100;
+/// Runs kept per task for the history, newest last.
+pub const HISTORY_PER_TASK: usize = 20;
+
 /// Local days remembered per task as "has run", newest last.
 pub const DONE_DAYS_MAX: usize = 4;
 
@@ -120,6 +123,8 @@ pub struct Loaded {
     pub settings: Settings,
     pub secrets: Secrets,
     pub runs: HashMap<String, Run>,
+    /// Newest last, at most [`HISTORY_PER_TASK`] each.
+    pub history: HashMap<String, Vec<Run>>,
     pub done: Done,
 }
 
@@ -314,6 +319,21 @@ impl Store {
                     }
                 }
             }
+            if let Some(Value::Object(history)) = file.get_mut("history").map(Value::take) {
+                for (id, runs) in history {
+                    let mut list: Vec<Run> = runs
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|r| serde_json::from_value::<Run>(r.clone()).ok())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let keep = list.len().min(HISTORY_PER_TASK);
+                    list.drain(..list.len() - keep);
+                    out.history.insert(id, list);
+                }
+            }
             if let Some(Value::Object(done)) = file.get_mut("done").map(Value::take) {
                 for (id, days) in done {
                     // One day as a string, or the days as a list.
@@ -336,6 +356,7 @@ impl Store {
         let known = |id: &String| out.tasks.iter().any(|t| &t.id == id);
         out.secrets.retain(|id, _| known(id));
         out.runs.retain(|id, _| known(id));
+        out.history.retain(|id, _| known(id));
         out.done.retain(|id, _| known(id));
         out
     }
@@ -382,11 +403,18 @@ impl Store {
         )
     }
 
-    pub fn stage_runs(&self, runs: &HashMap<String, Run>, done: &Done) -> io::Result<Staged> {
+    pub fn stage_runs(
+        &self,
+        runs: &HashMap<String, Run>,
+        history: &HashMap<String, Vec<Run>>,
+        done: &Done,
+    ) -> io::Result<Staged> {
         #[derive(Serialize)]
         struct File<'a> {
             version: u64,
             runs: Vec<&'a Run>,
+            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            history: BTreeMap<&'a str, &'a [Run]>,
             done: BTreeMap<&'a str, &'a [String]>,
         }
         let mut list: Vec<&Run> = runs.values().collect();
@@ -396,6 +424,10 @@ impl Store {
             &File {
                 version: SCHEMA_VERSION,
                 runs: list,
+                history: history
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_slice()))
+                    .collect(),
                 done: done
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_slice()))
@@ -425,8 +457,13 @@ impl Store {
         self.commit(self.stage_secrets(secrets)?)
     }
 
-    pub fn save_runs(&self, runs: &HashMap<String, Run>, done: &Done) -> io::Result<()> {
-        self.commit(self.stage_runs(runs, done)?)
+    pub fn save_runs(
+        &self,
+        runs: &HashMap<String, Run>,
+        history: &HashMap<String, Vec<Run>>,
+        done: &Done,
+    ) -> io::Result<()> {
+        self.commit(self.stage_runs(runs, history, done)?)
     }
 
     fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {

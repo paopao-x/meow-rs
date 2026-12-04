@@ -1090,6 +1090,58 @@ fn a_random_window_draws_one_minute_per_task_and_day() {
 }
 
 #[tokio::test]
+async fn runs_are_kept_newest_first() {
+    let clock = FakeClock::at(datetime!(2026-10-12 08:00:00 +8));
+    let r = rig_with(clock.shared(), quick_config(), |_| Reply::json(200, "{}")).await;
+    let id = scheduled_rig_task(&r, 510);
+    clock.set(datetime!(2026-10-12 08:31:00 +8));
+    assert_eq!(r.engine.tick(), std::slice::from_ref(&id));
+    r.engine.run_pending().await;
+    r.engine.run_task(&id, false).unwrap();
+    r.engine.run_pending().await;
+    let history = r.engine.history(&id).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].trigger, Trigger::Manual);
+    assert_eq!(history[1].trigger, Trigger::Scheduled);
+    assert!(r.engine.history("nope").is_err());
+}
+
+#[tokio::test]
+async fn a_failed_scheduled_run_is_tried_again() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let clock = FakeClock::at(datetime!(2026-10-12 08:00:00 +8));
+    let r = rig_with(clock.shared(), quick_config(), move |_| {
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Reply::json(503, "{}")
+        } else {
+            Reply::json(200, "{}")
+        }
+    })
+    .await;
+    let id = scheduled_rig_task(&r, 510);
+    clock.set(datetime!(2026-10-12 08:31:00 +8));
+    assert_eq!(r.engine.tick(), std::slice::from_ref(&id));
+    r.engine.run_pending().await;
+    assert_eq!(
+        run_of(&r.engine.snapshot(false), &id).steps[0].status,
+        StepStatus::Failed
+    );
+    // Nine minutes: not yet (the first wait is ten).
+    clock.set(datetime!(2026-10-12 08:40:00 +8));
+    assert!(r.engine.tick().is_empty());
+    clock.set(datetime!(2026-10-12 08:42:00 +8));
+    assert_eq!(r.engine.tick(), std::slice::from_ref(&id));
+    r.engine.run_pending().await;
+    let run = run_of(&r.engine.snapshot(false), &id);
+    assert_eq!(run.trigger, Trigger::Retry);
+    assert_eq!(run.steps[0].status, StepStatus::Ok);
+    // Nothing more after the retry worked.
+    clock.set(datetime!(2026-10-12 10:00:00 +8));
+    assert!(r.engine.tick().is_empty());
+}
+
+#[tokio::test]
 async fn a_window_runs_inside_it_and_once() {
     let clock = FakeClock::at(datetime!(2026-10-12 08:00:00 +8));
     let r = rig_with(clock.shared(), quick_config(), |_| Reply::json(200, "{}")).await;

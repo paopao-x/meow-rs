@@ -6,6 +6,7 @@ mod support;
 use meow_checkin::store::Store;
 use meow_checkin::{Engine, EngineConfig, SystemClock, SystemConnector};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -351,9 +352,9 @@ fn a_later_state_is_never_overwritten_by_an_earlier_one() {
     let mut done = meow_checkin::store::Done::new();
     let runs = std::collections::HashMap::new();
     meow_checkin::store::mark_done(&mut done, "t1", "2026-10-12");
-    let earlier = store.stage_runs(&runs, &done).unwrap();
+    let earlier = store.stage_runs(&runs, &HashMap::new(), &done).unwrap();
     meow_checkin::store::mark_done(&mut done, "t1", "2026-10-13");
-    let later = store.stage_runs(&runs, &done).unwrap();
+    let later = store.stage_runs(&runs, &HashMap::new(), &done).unwrap();
     // Written in the other order, as two threads may.
     store.commit(later).unwrap();
     store.commit(earlier).unwrap();

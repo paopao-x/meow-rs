@@ -282,6 +282,8 @@ pub enum Trigger {
     CatchUp,
     Manual,
     Trial,
+    /// A scheduled run that failed for a reason worth trying again.
+    Retry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
