@@ -4,6 +4,8 @@
 //! the tunnel, listeners, DNS, and API.
 
 pub mod auth;
+#[cfg(target_os = "macos")]
+pub mod compiled_rule_cache;
 pub mod dns_parser;
 pub mod ech_dns;
 // Force-disabled on iOS/Android: mobile apps embed their own UI and must not
@@ -4383,7 +4385,7 @@ async fn build_config_inner(
     )
     .await?;
 
-    let (proxies, _, _) = {
+    let (proxies, rule_providers) = {
         let res = rebuild_from_raw_impl_async(
             raw.clone(),
             cache_dir_buf.clone(),
@@ -4397,29 +4399,10 @@ async fn build_config_inner(
             None,
         )
         .await?;
-        (res.proxies, res.rules, res.dialer_registry)
-    };
-
-    // Load rule-providers before DNS so that `nameserver-policy` `rule-set:`
-    // entries can resolve against them. This uses the step-1 proxy registry;
-    // step-2 only differs in DIRECT's resolver field (see ADR-0012), which
-    // does not affect provider `proxy:` resolution or HTTP fetches.
-    let download_proxy = internal_http::first_named_proxy(raw.proxies.as_deref(), &proxies);
-    let rule_providers = match raw.rule_providers.as_ref() {
-        Some(map) if !map.is_empty() => {
-            load_rule_providers_async(
-                map.clone(),
-                cache_dir_buf.clone(),
-                ctx.clone(),
-                download_proxy,
-                proxies.clone(),
-                Arc::clone(&provider_payloads),
-                Some(dialer_registry.clone()),
-                raw.strict.unwrap_or(false),
-            )
-            .await?
-        }
-        _ => HashMap::new(),
+        // DNS and the final routing pass share the live provider objects
+        // already loaded with the step-1 registry. Loading again would
+        // rebuild the same matchers and could repeat a cache-miss fetch.
+        (res.proxies, res.rule_providers)
     };
 
     // DNS — pass the explicit mmdb path so fallback-filter GeoIP uses the

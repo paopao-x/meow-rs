@@ -739,6 +739,203 @@ impl<T: Clone + 'static> Default for DomainTrie<T> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Compiled snapshot codec (ZST values only)
+// ---------------------------------------------------------------------------
+//
+// A sealed `DomainTrie<()>` is fully described by two arrays: its node array
+// (`label` offset + packed `child_mask`) and its label arena. The value side
+// table is derived from the masks, so it is not stored. The encoding is
+// little-endian and self-describing enough to reject corruption without
+// trusting any length:
+//
+//   magic:       [u8; 4] = "MDT1"
+//   len:         u32      insertion count (only affects `is_empty`)
+//   node_count:  u32      sealed node count including the trailing sentinel
+//   nodes:       node_count × (label: u32, child_mask: u32)
+//   label_len:   u32
+//   labels:      [u8; label_len]  `.`-terminated label arena
+//
+// Decoding bounds-checks the total length first (no trailing bytes), then
+// every node: label offsets must point at a real label start, child runs must
+// be monotonic and partition the node array in breadth-first order, and each
+// run must stay label-sorted so `find_child`'s binary search is exact.
+
+const SNAPSHOT_MAGIC: [u8; 4] = *b"MDT1";
+/// magic + insertion count + node count.
+const SNAPSHOT_HEADER_LEN: usize = 12;
+const SNAPSHOT_NODE_LEN: usize = 8;
+
+impl DomainTrie<()> {
+    /// Serialise this sealed trie into the portable snapshot format.
+    ///
+    /// Returns `None` when the trie has not been [`seal`](Self::seal)ed, or
+    /// when a count does not fit the encoding. A snapshot round-trips through
+    /// [`Self::from_compiled_snapshot`] with identical match semantics.
+    pub fn compiled_snapshot(&self) -> Option<Vec<u8>> {
+        let TrieState::Sealed(sealed) = &self.state else {
+            return None;
+        };
+        let len = u32::try_from(self.len).ok()?;
+        let node_count = u32::try_from(sealed.nodes.len()).ok()?;
+        let label_len = u32::try_from(sealed.labels.len()).ok()?;
+        if !(2..=(1 << MASK_SHIFT)).contains(&usize::try_from(node_count).ok()?) {
+            return None;
+        }
+
+        let capacity = SNAPSHOT_HEADER_LEN
+            .checked_add(
+                usize::try_from(node_count)
+                    .ok()?
+                    .checked_mul(SNAPSHOT_NODE_LEN)?,
+            )?
+            .checked_add(4)?
+            .checked_add(usize::try_from(label_len).ok()?)?;
+        let mut out = Vec::with_capacity(capacity);
+        out.extend_from_slice(&SNAPSHOT_MAGIC);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&node_count.to_le_bytes());
+        for node in &sealed.nodes {
+            out.extend_from_slice(&node.label.to_le_bytes());
+            out.extend_from_slice(&node.child_mask.to_le_bytes());
+        }
+        out.extend_from_slice(&label_len.to_le_bytes());
+        out.extend_from_slice(&sealed.labels);
+        debug_assert_eq!(out.len(), capacity);
+        Some(out)
+    }
+
+    /// Rebuild a sealed trie from [`Self::compiled_snapshot`] bytes.
+    ///
+    /// Returns `None` for truncated, trailing, or internally inconsistent
+    /// input. Every offset, child-run boundary, and label reference is
+    /// validated before the layout is adopted.
+    pub fn from_compiled_snapshot(bytes: &[u8]) -> Option<Self> {
+        if bytes.get(..4)? != SNAPSHOT_MAGIC.as_slice() {
+            return None;
+        }
+        let len = usize::try_from(read_u32_le(bytes, 4)?).ok()?;
+        let node_count = usize::try_from(read_u32_le(bytes, 8)?).ok()?;
+        if !(2..=(1 << MASK_SHIFT)).contains(&node_count) {
+            return None;
+        }
+
+        let nodes_end =
+            SNAPSHOT_HEADER_LEN.checked_add(node_count.checked_mul(SNAPSHOT_NODE_LEN)?)?;
+        let label_len = usize::try_from(read_u32_le(bytes, nodes_end)?).ok()?;
+        let labels_start = nodes_end.checked_add(4)?;
+        let labels_end = labels_start.checked_add(label_len)?;
+        // Exact length: no truncation and no ignored trailing bytes.
+        if labels_end != bytes.len() {
+            return None;
+        }
+        let label_bytes = bytes.get(labels_start..labels_end)?;
+
+        // The arena is a concatenation of `.`-terminated labels. Collect each
+        // label start so node offsets can only reference real labels.
+        if label_bytes.first().copied() != Some(b'.') {
+            return None;
+        }
+        let mut label_starts: Vec<usize> = Vec::new();
+        let mut pos = 0usize;
+        while pos < label_bytes.len() {
+            label_starts.push(pos);
+            let rest = label_bytes.get(pos..)?;
+            let dot = rest.iter().position(|&b| b == b'.')?;
+            std::str::from_utf8(rest.get(..dot)?).ok()?;
+            pos = pos.checked_add(dot)?.checked_add(1)?;
+        }
+
+        let mut nodes: Vec<Node> = Vec::with_capacity(node_count);
+        let mut total_values = 0u32;
+        for index in 0..node_count {
+            let offset = SNAPSHOT_HEADER_LEN.checked_add(index.checked_mul(SNAPSHOT_NODE_LEN)?)?;
+            let label = read_u32_le(bytes, offset)?;
+            let child_mask = read_u32_le(bytes, offset.checked_add(4)?)?;
+            total_values = total_values.checked_add((child_mask >> MASK_SHIFT).count_ones())?;
+            nodes.push(Node { label, child_mask });
+        }
+
+        // Root is the empty label at offset 0 and its first child starts the
+        // breadth-first order at index 1. The sentinel closes the last run.
+        let real_count = node_count.checked_sub(1)?;
+        if nodes.first()?.label != 0 || nodes.first()?.first_child() != 1 {
+            return None;
+        }
+        if nodes.last()?.first_child() != real_count {
+            return None;
+        }
+
+        // Child runs must be monotonic (breadth-first partitioning) and every
+        // node label must be a real arena label.
+        let mut previous_first = 0usize;
+        for node in &nodes {
+            let first = node.first_child();
+            if first < previous_first || first > real_count {
+                return None;
+            }
+            previous_first = first;
+            if label_starts.binary_search(&(node.label as usize)).is_err() {
+                return None;
+            }
+        }
+
+        // `find_child` binary-searches a run, so labels inside each run must be
+        // strictly ascending byte-wise. Runs for real nodes are
+        // `[first_child(i), first_child(i + 1))`; the sentinel's own run is
+        // unused.
+        for index in 0..real_count {
+            let start = nodes[index].first_child();
+            let end = nodes[index + 1].first_child();
+            for child in (start + 1)..end {
+                let previous_label = label_bytes.get(nodes[child - 1].label as usize..)?;
+                let current_label = label_bytes.get(nodes[child].label as usize..)?;
+                let previous_label =
+                    previous_label.get(..previous_label.iter().position(|&b| b == b'.')?)?;
+                let current_label =
+                    current_label.get(..current_label.iter().position(|&b| b == b'.')?)?;
+                if previous_label >= current_label {
+                    return None;
+                }
+            }
+        }
+
+        // A zero insertion count cannot coexist with live value masks. The
+        // converse is allowed: `insert` after `seal` bumps `len` without
+        // adding a mask (the insertion is ignored), and such a trie must
+        // still round-trip.
+        if len == 0 && total_values != 0 {
+            return None;
+        }
+
+        let total_values = usize::try_from(total_values).ok()?;
+        let mut value_base: Vec<u32> = Vec::with_capacity(node_count.div_ceil(VALUE_BLOCK));
+        let mut value_index = 0u32;
+        for block in (0..node_count).step_by(VALUE_BLOCK) {
+            value_base.push(value_index);
+            let block_end = (block + VALUE_BLOCK).min(node_count);
+            for node in &nodes[block..block_end] {
+                value_index += (node.child_mask >> MASK_SHIFT).count_ones();
+            }
+        }
+
+        Some(DomainTrie {
+            state: TrieState::Sealed(Sealed {
+                nodes: nodes.into_boxed_slice(),
+                values: vec![(); total_values].into_boxed_slice(),
+                value_base: value_base.into_boxed_slice(),
+                labels: label_bytes.to_vec().into_boxed_slice(),
+            }),
+            len,
+        })
+    }
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    Some(u32::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
 #[cfg(test)]
 mod proptests {
     use super::*;
@@ -1077,5 +1274,146 @@ mod tests {
         assert_eq!(trie.search("foo.example.com"), Some(&2));
         assert_eq!(trie.search("a.b.example.com"), Some(&3));
         assert_eq!(trie.search("other.com"), None);
+    }
+
+    fn write_u32_le(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn compiled_snapshot_round_trips_sealed_trie() {
+        let mut trie: DomainTrie<()> = DomainTrie::new();
+        for pattern in [
+            "example.com",
+            "*.wild.example",
+            ".deep.example",
+            "+.plus.example",
+            "A.Mixed.Case",
+        ] {
+            trie.insert(pattern, ());
+        }
+        // An unsealed trie has no compiled representation.
+        assert!(trie.compiled_snapshot().is_none());
+
+        trie.seal();
+        let bytes = trie.compiled_snapshot().expect("sealed trie snapshot");
+        let decoded = DomainTrie::from_compiled_snapshot(&bytes).expect("decode");
+
+        for query in [
+            "example.com",
+            "www.example.com",
+            "foo.wild.example",
+            "a.b.deep.example",
+            "sub.plus.example",
+            "plus.example",
+            "a.mixed.case",
+            "A.MIXED.CASE",
+            "unrelated.test",
+        ] {
+            assert_eq!(
+                decoded.search(query).is_some(),
+                trie.search(query).is_some(),
+                "divergence on {query}"
+            );
+        }
+        assert_eq!(decoded.is_empty(), trie.is_empty());
+        // Re-encoding is byte-identical, so `len`, node order, and the label
+        // arena all survive the round-trip.
+        assert_eq!(
+            decoded.compiled_snapshot().as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
+
+    #[test]
+    fn compiled_snapshot_round_trips_empty_trie() {
+        let mut trie: DomainTrie<()> = DomainTrie::new();
+        trie.seal();
+        let bytes = trie.compiled_snapshot().expect("empty sealed snapshot");
+        let decoded = DomainTrie::from_compiled_snapshot(&bytes).expect("decode empty");
+        assert!(decoded.is_empty());
+        assert_eq!(decoded.search("anything.test"), None);
+        assert_eq!(
+            decoded.compiled_snapshot().as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
+
+    #[test]
+    fn compiled_snapshot_round_trips_post_seal_insert_count() {
+        // `insert` after `seal` is ignored structurally but still bumps the
+        // stored insertion count; the snapshot must still round-trip.
+        let mut trie: DomainTrie<()> = DomainTrie::new();
+        trie.insert("kept.example", ());
+        trie.seal();
+        let before = trie.compiled_snapshot().expect("before");
+        trie.insert("ignored.example", ());
+        let bytes = trie.compiled_snapshot().expect("after");
+        assert_ne!(before, bytes, "the ignored insert still bumps `len`");
+
+        let decoded = DomainTrie::from_compiled_snapshot(&bytes).expect("decode");
+        assert!(decoded.search("kept.example").is_some());
+        assert!(decoded.search("ignored.example").is_none());
+        assert_eq!(
+            decoded.compiled_snapshot().as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
+
+    #[test]
+    fn compiled_snapshot_rejects_malformed_bytes() {
+        let mut trie: DomainTrie<()> = DomainTrie::new();
+        trie.insert("example.com", ());
+        trie.insert("other.example", ());
+        trie.seal();
+        let bytes = trie.compiled_snapshot().expect("snapshot");
+
+        let mut bad = bytes.clone();
+        bad[0] ^= 0xff;
+        assert!(DomainTrie::from_compiled_snapshot(&bad).is_none());
+
+        assert!(DomainTrie::from_compiled_snapshot(&bytes[..bytes.len() - 1]).is_none());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(DomainTrie::from_compiled_snapshot(&trailing).is_none());
+
+        // Zero node count (a sealed trie always has a root + sentinel).
+        let mut bad = bytes.clone();
+        write_u32_le(&mut bad, 8, 0);
+        assert!(DomainTrie::from_compiled_snapshot(&bad).is_none());
+
+        // Root's first child must open the breadth-first order at index 1.
+        let mut bad = bytes.clone();
+        write_u32_le(&mut bad, SNAPSHOT_HEADER_LEN + 4, 0);
+        assert!(DomainTrie::from_compiled_snapshot(&bad).is_none());
+
+        // A node label must reference a real label start in the arena.
+        let mut bad = bytes.clone();
+        let node_count = read_u32_le(&bytes, 8).unwrap() as usize;
+        let label_len_offset = SNAPSHOT_HEADER_LEN + node_count * SNAPSHOT_NODE_LEN;
+        let label_len = read_u32_le(&bytes, label_len_offset).unwrap();
+        write_u32_le(&mut bad, SNAPSHOT_HEADER_LEN + 8, label_len);
+        assert!(DomainTrie::from_compiled_snapshot(&bad).is_none());
+
+        // Out-of-order labels inside one child run break binary search.
+        let mut ordered: DomainTrie<()> = DomainTrie::new();
+        ordered.insert("a.example", ());
+        ordered.insert("b.example", ());
+        ordered.seal();
+        let mut bad = ordered.compiled_snapshot().expect("ordered snapshot");
+        // Root -> example, then `a` and `b` as consecutive children.
+        let second = SNAPSHOT_HEADER_LEN + 2 * SNAPSHOT_NODE_LEN;
+        let third = SNAPSHOT_HEADER_LEN + 3 * SNAPSHOT_NODE_LEN;
+        let second_label = read_u32_le(&bad, second).unwrap();
+        let third_label = read_u32_le(&bad, third).unwrap();
+        write_u32_le(&mut bad, second, third_label);
+        write_u32_le(&mut bad, third, second_label);
+        assert!(DomainTrie::from_compiled_snapshot(&bad).is_none());
+
+        // `len == 0` with live value masks claims an empty trie while holding
+        // patterns — reject the contradiction.
+        let mut bad = bytes;
+        write_u32_le(&mut bad, 4, 0);
+        assert!(DomainTrie::from_compiled_snapshot(&bad).is_none());
     }
 }

@@ -71,6 +71,9 @@ httparse = "1"
 zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
 dashmap = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+sha2 = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

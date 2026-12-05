@@ -591,7 +591,7 @@ fn seven_background_providers_start_cache_only_without_any_http_request() {
     assert_eq!(requests, 0, "background startup must not dial HTTP at all");
     assert!(elapsed < Duration::from_secs(2), "startup took {elapsed:?}");
     assert_eq!(out.len(), 7);
-    assert_eq!(prefetched.len(), 1);
+    assert!(prefetched.is_empty(), "background providers load from disk once");
     assert!(out["p0"].matches_domain("cached.example"));
     assert!(out["p0"].last_error().is_none());
     assert!(out["p0"].updated_at_secs() > 0);

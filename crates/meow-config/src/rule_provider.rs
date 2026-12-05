@@ -288,7 +288,7 @@ impl RuleProvider {
             || self.refresh_gen.fetch_add(1, Ordering::Relaxed).into(),
             |(_, gen)| *gen,
         );
-        let boxed: Box<dyn RuleSet> = crate::spawn_blocking_with_current_dispatcher(move || {
+        let new_rules = crate::spawn_blocking_with_current_dispatcher(move || {
             let rules = match validated {
                 Some((rules, _)) => rules,
                 None => parse_bytes_to_ruleset_with_format(
@@ -307,12 +307,11 @@ impl RuleProvider {
                     *written_gen = gen;
                 }
             }
-            Ok::<Box<dyn RuleSet>, anyhow::Error>(rules)
+            Ok::<Arc<dyn RuleSet>, anyhow::Error>(rules)
         })
         .await
         .map_err(|e| anyhow!("parse task panicked: {e}"))??;
-        let count = boxed.len();
-        let new_rules: Arc<dyn RuleSet> = Arc::from(boxed);
+        let count = new_rules.len();
         // The compiled rule table bakes each RULE-SET slot's "needs IP /
         // needs process" demand at build time; behavior is fixed per
         // provider, so only a classical set gaining or losing IP / PROCESS
@@ -362,8 +361,8 @@ impl RuleProvider {
 
     /// Atomically install a freshly-parsed rule set (initial fill after an
     /// acquisition-then-parse load, or a refresh).
-    fn swap_rules(&self, rules: Box<dyn RuleSet>) {
-        *self.rules.write() = Arc::from(rules);
+    fn swap_rules(&self, rules: Arc<dyn RuleSet>) {
+        *self.rules.write() = rules;
         self.touch();
     }
 }
@@ -428,12 +427,8 @@ pub fn prefetch_payloads(
     let mut out = HashMap::new();
     for (name, cfg) in raw_providers {
         if background_fetch_enabled(cfg) {
-            // Do not resolve/dial a proxy during cold-start prefetch. These
-            // behaviors have no geo-context dependencies; cached data alone
-            // is sufficient here and the full registry is retained at load.
-            if let Ok(Some(bytes)) = read_payload_bytes(name, cfg, cache_dir, None) {
-                out.insert(name.clone(), bytes);
-            }
+            // Domain and IP-CIDR providers cannot reference Geo data. The
+            // load pass can read and validate their cache in one step.
             continue;
         }
         let download_proxy = if cfg.provider_type == "http" {
@@ -481,30 +476,6 @@ fn read_payload_bytes(
                 return Err(anyhow!("http provider '{name}' requires a 'url'"));
             }
             let cache_path = resolve_path(cfg, cache_dir, name, false)?;
-            if background_fetch_enabled(cfg) {
-                let Some(path) = cache_path else {
-                    return Ok(None);
-                };
-                let Ok(bytes) = read_provider_file(&path) else {
-                    return Ok(None);
-                };
-                let behavior = cfg
-                    .behavior
-                    .parse::<RuleSetBehavior>()
-                    .map_err(|e| anyhow!(e))?;
-                if parse_bytes_to_ruleset_with_format(
-                    &bytes,
-                    behavior,
-                    parse_explicit_format(cfg)?,
-                    &ParserContext::empty(),
-                    false,
-                )
-                .is_ok()
-                {
-                    return Ok(Some(bytes));
-                }
-                return Ok(None);
-            }
             let prefer_cache = cfg.interval.unwrap_or(0) > 0;
             let bytes = fetch_http_blocking_with_cache(
                 cfg,
@@ -514,7 +485,7 @@ fn read_payload_bytes(
                 &ParserContext::empty(),
                 false,
             )?;
-            Ok(Some(bytes))
+            Ok(Some(bytes.bytes))
         }
         _ => Ok(None),
     }
@@ -937,32 +908,30 @@ fn load_http(
         *provider.last_error.write() = Some("Rule data unavailable; awaiting background download.");
         return Ok(provider);
     }
-    let bytes_owned;
-    let bytes: &[u8] = match prefetched {
-        Some(b)
-            if parse_bytes_to_ruleset_with_format(b, behavior, explicit_format, ctx, strict)
-                .is_ok() =>
-        {
-            b
+    let parsed_prefetch = prefetched.and_then(|bytes| {
+        parse_bytes_to_ruleset_with_format(bytes, behavior, explicit_format, ctx, strict)
+            .ok()
+            .map(|rules| (bytes, rules))
+    });
+    let fetched;
+    let (bytes, rules) = match parsed_prefetch {
+        Some(parsed) => parsed,
+        None => {
+            fetched = match fetch_http_blocking_with_cache(
+                cfg,
+                cache_path.as_deref(),
+                download_proxy,
+                interval > 0,
+                ctx,
+                strict,
+            ) {
+                Ok(payload) => payload,
+                Err(e) if e.is::<CandidatePayloadError>() => return Err(LoadError::Payload(e)),
+                Err(e) => return Err(LoadError::Acquisition(Box::new(provider), e)),
+            };
+            (fetched.bytes.as_slice(), fetched.rules)
         }
-        _ => match fetch_http_blocking_with_cache(
-            cfg,
-            cache_path.as_deref(),
-            download_proxy,
-            interval > 0,
-            ctx,
-            strict,
-        ) {
-            Ok(b) => {
-                bytes_owned = b;
-                &bytes_owned
-            }
-            Err(e) if e.is::<CandidatePayloadError>() => return Err(LoadError::Payload(e)),
-            Err(e) => return Err(LoadError::Acquisition(Box::new(provider), e)),
-        },
     };
-    let rules = parse_bytes_to_ruleset_with_format(bytes, behavior, explicit_format, ctx, strict)
-        .map_err(LoadError::Payload)?;
     // Prefetch only acquires bytes. Persist after the load-time context has
     // validated them, never while an unvalidated candidate is being downloaded.
     if let Some(path) = &cache_path {
@@ -1142,6 +1111,45 @@ fn parse_explicit_format(cfg: &RawRuleProvider) -> Result<Option<RuleSetFormat>>
 }
 
 fn parse_bytes_to_ruleset_with_format(
+    bytes: &[u8],
+    behavior: RuleSetBehavior,
+    explicit_format: Option<RuleSetFormat>,
+    ctx: &ParserContext,
+    strict: bool,
+) -> Result<Arc<dyn RuleSet>> {
+    #[cfg(target_os = "macos")]
+    let key = (bytes.len() <= MAX_PROVIDER_BYTES)
+        .then(|| {
+            crate::compiled_rule_cache::key(
+                bytes,
+                behavior,
+                &format!("{explicit_format:?}"),
+                strict,
+            )
+        })
+        .flatten();
+    #[cfg(target_os = "macos")]
+    if let Some(rules) = key
+        .as_ref()
+        .and_then(|key| crate::compiled_rule_cache::load(key, behavior))
+    {
+        return Ok(Arc::from(rules));
+    }
+    let rules: Arc<dyn RuleSet> = Arc::from(compile_ruleset(
+        bytes,
+        behavior,
+        explicit_format,
+        ctx,
+        strict,
+    )?);
+    #[cfg(target_os = "macos")]
+    if let Some(key) = key {
+        crate::compiled_rule_cache::enqueue(key, Arc::clone(&rules));
+    }
+    Ok(rules)
+}
+
+fn compile_ruleset(
     bytes: &[u8],
     behavior: RuleSetBehavior,
     explicit_format: Option<RuleSetFormat>,
@@ -1344,18 +1352,22 @@ fn fetch_http_blocking_with_cache(
     prefer_cache: bool,
     ctx: &ParserContext,
     strict: bool,
-) -> Result<Vec<u8>> {
+) -> Result<ValidatedPayload> {
     let behavior = cfg
         .behavior
         .parse::<RuleSetBehavior>()
         .map_err(|e| anyhow!(e))?;
     let format = parse_explicit_format(cfg)?;
     let candidates = configured_candidates(cfg)?;
-    let cached = || -> Result<Vec<u8>> {
+    let cached = || -> Result<ValidatedPayload> {
         let path = cache_path.ok_or_else(|| anyhow!("no provider cache path"))?;
         let bytes = read_provider_file(path)?;
-        parse_bytes_to_ruleset_with_format(&bytes, behavior, format, ctx, strict)?;
-        Ok(bytes)
+        let rules = parse_bytes_to_ruleset_with_format(&bytes, behavior, format, ctx, strict)?;
+        Ok(ValidatedPayload {
+            bytes,
+            rules,
+            generation: 0,
+        })
     };
     if prefer_cache || crate::is_offline_validate() {
         if let Ok(bytes) = cached() {
@@ -1391,7 +1403,7 @@ fn fetch_http_blocking(
     format: Option<RuleSetFormat>,
     ctx: &ParserContext,
     strict: bool,
-) -> Result<Vec<u8>> {
+) -> Result<ValidatedPayload> {
     let candidates = candidates.to_vec();
     let proxy = proxy.cloned();
     let headers = headers.to_vec();
@@ -1411,7 +1423,6 @@ fn fetch_http_blocking(
             strict,
             None,
         ))
-        .map(|p| p.bytes)
     })
     .join()
     .map_err(|payload| {
@@ -1445,7 +1456,7 @@ pub(crate) async fn fetch_http_async(
 
 struct ValidatedPayload {
     bytes: Vec<u8>,
-    rules: Box<dyn RuleSet>,
+    rules: Arc<dyn RuleSet>,
     generation: u64,
 }
 
@@ -1693,6 +1704,38 @@ mod tests {
         .unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out.get("p").unwrap().rule_count(), 1);
+    }
+
+    #[test]
+    fn invalid_prefetched_http_payload_falls_back_to_cached_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("p.yaml");
+        let cached = b"payload:\n  - cached.example.com\n";
+        std::fs::write(&cache_path, cached).unwrap();
+        let mut cfg = http_cfg(Some("DIRECT"));
+        cfg.path = Some("p.yaml".to_string());
+        cfg.interval = Some(60);
+        let providers = HashMap::from([("p".to_string(), cfg)]);
+        let prefetched = HashMap::from([("p".to_string(), b"payload: [".to_vec())]);
+        let loaded = load_providers_prefetched(
+            &providers,
+            Some(dir.path()),
+            &ctx(),
+            None,
+            &|_| None,
+            &prefetched,
+            None,
+            true,
+        )
+        .unwrap();
+        let provider = &loaded["p"];
+        assert_eq!(provider.rule_count(), 1);
+        let metadata = Metadata {
+            host: "cached.example.com".into(),
+            ..Default::default()
+        };
+        assert!(provider.matches(&metadata, &RuleMatchHelper));
+        assert_eq!(std::fs::read(&cache_path).unwrap(), cached);
     }
 
     #[test]

@@ -621,6 +621,9 @@ fn run_application_inner(
         return Ok(());
     }
 
+    #[cfg(target_os = "macos")]
+    meow_config::compiled_rule_cache::initialize();
+
     // Run the async runtime. The blocking pool is for OS calls (route
     // tables, iface counters, geodata rebuild); a cap keeps a burst from
     // sizing it for the rest of the process's life.
@@ -1905,6 +1908,8 @@ async fn run(
         on_ready()?;
     }
     info!("meow-rs is running");
+    #[cfg(target_os = "macos")]
+    meow_config::compiled_rule_cache::start_writer();
 
     // Wait for shutdown signal
     shutdown.wait().await?;

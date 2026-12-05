@@ -91,6 +91,18 @@ pub trait RuleSet: Send + Sync {
         self.len() == 0
     }
 
+    /// Portable, already-compiled representation of this set, if the
+    /// behavior supports one.
+    ///
+    /// `Domain` and `IpCidr` sets return their compact interior (sealed trie /
+    /// coalesced intervals plus the accepted-entry count); `Classical` sets
+    /// contain arbitrary rules and return `None`. Rebuild with
+    /// [`rule_set_from_compiled_snapshot`]. The default is `None` for custom
+    /// implementations.
+    fn compiled_snapshot(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Domain-only match for DNS `nameserver-policy` `rule-set:` entries.
     ///
     /// Unlike [`RuleSet::matches`], this takes a bare domain string instead of
@@ -151,6 +163,69 @@ pub fn build_rule_set_checked(
             Ok(Box::new(builder.build()))
         }
     }
+}
+
+/// Rebuild a rule-set from [`RuleSet::compiled_snapshot`] bytes.
+///
+/// Only `Domain` and `IpCidr` have compiled representations; `Classical`
+/// returns `None`. `behavior` must match the snapshot's embedded tag — a
+/// domain snapshot passed as `IpCidr` (or vice versa) is rejected. The
+/// accepted-entry count is restored alongside the matcher, so `len()` is
+/// preserved exactly even when the underlying trie/intervals coalesce or
+/// deduplicate entries.
+///
+/// Every byte is bounds-checked by the nested codecs; malformed, truncated,
+/// or trailing data yields `None`.
+pub fn rule_set_from_compiled_snapshot(
+    behavior: RuleSetBehavior,
+    bytes: &[u8],
+) -> Option<Box<dyn RuleSet>> {
+    let magic = match behavior {
+        RuleSetBehavior::Domain => SNAPSHOT_MAGIC_DOMAIN,
+        RuleSetBehavior::IpCidr => SNAPSHOT_MAGIC_IPCIDR,
+        RuleSetBehavior::Classical => return None,
+    };
+    let (count, payload) = split_compiled_snapshot(bytes, magic)?;
+    match behavior {
+        RuleSetBehavior::Domain => {
+            let trie = DomainTrie::from_compiled_snapshot(payload)?;
+            if (count == 0) != trie.is_empty() {
+                return None;
+            }
+            Some(Box::new(DomainRuleSet { trie, count }))
+        }
+        RuleSetBehavior::IpCidr => {
+            let set = IpRangeSet::from_compiled_snapshot(payload)?;
+            if (count == 0) != set.is_empty() {
+                return None;
+            }
+            Some(Box::new(IpCidrRuleSet { set, count }))
+        }
+        RuleSetBehavior::Classical => None,
+    }
+}
+
+const SNAPSHOT_MAGIC_DOMAIN: [u8; 4] = *b"MRD1";
+const SNAPSHOT_MAGIC_IPCIDR: [u8; 4] = *b"MRI1";
+
+/// Split a rule-set snapshot into its accepted-entry count and the nested
+/// matcher payload, checking the behavior tag and the 8-byte header bounds.
+fn split_compiled_snapshot(bytes: &[u8], magic: [u8; 4]) -> Option<(usize, &[u8])> {
+    if bytes.get(..4)? != magic.as_slice() {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+    Some((usize::try_from(count).ok()?, bytes.get(8..)?))
+}
+
+/// Wrap a matcher payload with its behavior tag and accepted-entry count.
+fn wrap_compiled_snapshot(magic: [u8; 4], count: usize, payload: &[u8]) -> Option<Vec<u8>> {
+    let count = u32::try_from(count).ok()?;
+    let mut out = Vec::with_capacity(8usize.checked_add(payload.len())?);
+    out.extend_from_slice(&magic);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(payload);
+    Some(out)
 }
 
 /// Recognise zstd-wrapped upstream MRS or the legacy local `MRS!` container.
@@ -400,6 +475,11 @@ impl RuleSet for DomainRuleSet {
     fn matches_domain(&self, domain: &str) -> bool {
         self.trie.search(domain).is_some()
     }
+
+    fn compiled_snapshot(&self) -> Option<Vec<u8>> {
+        let payload = self.trie.compiled_snapshot()?;
+        wrap_compiled_snapshot(SNAPSHOT_MAGIC_DOMAIN, self.count, &payload)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -494,6 +574,11 @@ impl RuleSet for IpCidrRuleSet {
 
     fn should_resolve_ip(&self) -> bool {
         true
+    }
+
+    fn compiled_snapshot(&self) -> Option<Vec<u8>> {
+        let payload = self.set.compiled_snapshot()?;
+        wrap_compiled_snapshot(SNAPSHOT_MAGIC_IPCIDR, self.count, &payload)
     }
 }
 
@@ -973,5 +1058,155 @@ mod tests {
             panic!("strict must reject a malformed mrs entry");
         };
         assert!(err.contains("+."), "unexpected: {err}");
+    }
+
+    fn write_u32_le(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn domain_compiled_snapshot_round_trips() {
+        let set = DomainRuleSet::from_entries(&[
+            "+.foo.com".to_string(),
+            "exact.example".to_string(),
+            "*.wild.example".to_string(),
+            "A.Mixed.Case".to_string(),
+            // Duplicate accepted entry: the count tracks accepted pushes, not
+            // distinct trie nodes.
+            "exact.example".to_string(),
+        ]);
+        assert_eq!(set.len(), 5);
+        let bytes = (&set as &dyn RuleSet)
+            .compiled_snapshot()
+            .expect("domain snapshot");
+        let decoded =
+            rule_set_from_compiled_snapshot(RuleSetBehavior::Domain, &bytes).expect("decode");
+        assert_eq!(decoded.behavior(), RuleSetBehavior::Domain);
+        assert_eq!(decoded.len(), 5, "accepted count must round-trip");
+        assert_eq!(
+            decoded.compiled_snapshot().as_deref(),
+            Some(bytes.as_slice())
+        );
+
+        for host in [
+            "a.foo.com",
+            "foo.com",
+            "exact.example",
+            "x.wild.example",
+            "a.mixed.case",
+            "A.MIXED.CASE",
+            "unrelated.test",
+        ] {
+            assert_eq!(
+                decoded.matches(&meta_host(host), &helper()),
+                set.matches(&meta_host(host), &helper()),
+                "divergence on {host}"
+            );
+            assert_eq!(decoded.matches_domain(host), set.matches_domain(host));
+        }
+
+        // Same payload under the wrong behavior tag is rejected.
+        assert!(
+            rule_set_from_compiled_snapshot(RuleSetBehavior::IpCidr, &bytes).is_none(),
+            "a domain snapshot must not decode as ipcidr"
+        );
+    }
+
+    #[test]
+    fn ipcidr_compiled_snapshot_round_trips() {
+        let set = IpCidrRuleSet::from_entries(&[
+            "10.0.0.0/8".to_string(),
+            "10.0.1.0/24".to_string(),
+            "fd00::/8".to_string(),
+            // Duplicate accepted entry: intervals coalesce but the count does
+            // not.
+            "10.0.0.0/8".to_string(),
+        ]);
+        assert_eq!(set.len(), 4);
+        let bytes = (&set as &dyn RuleSet)
+            .compiled_snapshot()
+            .expect("ipcidr snapshot");
+        let decoded =
+            rule_set_from_compiled_snapshot(RuleSetBehavior::IpCidr, &bytes).expect("decode");
+        assert_eq!(decoded.behavior(), RuleSetBehavior::IpCidr);
+        assert_eq!(decoded.len(), 4, "accepted count must round-trip");
+        assert_eq!(
+            decoded.compiled_snapshot().as_deref(),
+            Some(bytes.as_slice())
+        );
+
+        for address in [
+            "10.1.2.3",
+            "10.0.1.128",
+            "11.0.0.1",
+            "fd12::1",
+            "2001:db8::1",
+        ] {
+            assert_eq!(
+                decoded.matches(&meta_ip(address), &helper()),
+                set.matches(&meta_ip(address), &helper()),
+                "divergence on {address}"
+            );
+        }
+
+        assert!(
+            rule_set_from_compiled_snapshot(RuleSetBehavior::Domain, &bytes).is_none(),
+            "an ipcidr snapshot must not decode as domain"
+        );
+    }
+
+    #[test]
+    fn empty_compiled_snapshots_round_trip() {
+        for behavior in [RuleSetBehavior::Domain, RuleSetBehavior::IpCidr] {
+            let set = build_rule_set(behavior, &[], &ParserContext::empty());
+            let bytes = set.compiled_snapshot().expect("empty snapshot");
+            let decoded = rule_set_from_compiled_snapshot(behavior, &bytes).expect("decode empty");
+            assert_eq!(decoded.behavior(), behavior);
+            assert_eq!(decoded.len(), 0);
+            assert!(decoded.is_empty());
+        }
+    }
+
+    #[test]
+    fn classical_has_no_compiled_snapshot() {
+        let set = ClassicalRuleSet::from_entries(
+            &["DOMAIN-SUFFIX,example.com".to_string()],
+            &ParserContext::empty(),
+        );
+        assert!(set.compiled_snapshot().is_none());
+        assert!(rule_set_from_compiled_snapshot(RuleSetBehavior::Classical, &[]).is_none());
+    }
+
+    #[test]
+    fn compiled_snapshot_rejects_malformed_bytes() {
+        let domain = DomainRuleSet::from_entries(&["example.com".to_string()]);
+        let domain_bytes = domain.compiled_snapshot().expect("domain snapshot");
+        let ip = IpCidrRuleSet::from_entries(&["10.0.0.0/8".to_string()]);
+        let ip_bytes = ip.compiled_snapshot().expect("ip snapshot");
+
+        // Truncated / trailing / short input.
+        assert!(rule_set_from_compiled_snapshot(
+            RuleSetBehavior::Domain,
+            &domain_bytes[..domain_bytes.len() - 1]
+        )
+        .is_none());
+        let mut trailing = domain_bytes.clone();
+        trailing.push(0);
+        assert!(rule_set_from_compiled_snapshot(RuleSetBehavior::Domain, &trailing).is_none());
+        assert!(
+            rule_set_from_compiled_snapshot(RuleSetBehavior::Domain, &domain_bytes[..7]).is_none()
+        );
+
+        // Wrong magic for the requested behavior.
+        assert!(rule_set_from_compiled_snapshot(RuleSetBehavior::IpCidr, &domain_bytes).is_none());
+
+        // Zero count with a non-empty matcher is contradictory.
+        let mut bad = domain_bytes;
+        write_u32_le(&mut bad, 4, 0);
+        assert!(rule_set_from_compiled_snapshot(RuleSetBehavior::Domain, &bad).is_none());
+
+        let mut bad = ip_bytes;
+        write_u32_le(&mut bad, 4, 0);
+        assert!(rule_set_from_compiled_snapshot(RuleSetBehavior::IpCidr, &bad).is_none());
     }
 }
