@@ -785,7 +785,7 @@ pub(crate) mod tests {
             Some(Ipv4Addr::new(192, 168, 1, 20))
         );
         assert_eq!(f.host("weiba.pp.ua"), Some(Ipv4Addr::new(192, 168, 1, 20)));
-        assert_eq!(f.host("xweiba.pp.ua"), None);
+        assert_eq!(f.host("blocked.pp.ua"), None);
         assert_eq!(f.host("printer.lan"), Some(Ipv4Addr::new(192, 168, 1, 30)));
         assert_eq!(f.host("example.com"), None);
 
