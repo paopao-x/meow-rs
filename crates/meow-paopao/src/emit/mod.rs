@@ -696,7 +696,11 @@ pub fn build_clash_config(input: &EmitInput<'_>) -> ClashConfig {
         let mut g = Map::new();
         g.insert("name".into(), outbound_tags::SPEED_TEST.into());
         g.insert("type".into(), "select".into());
-        g.insert("proxies".into(), input.pool.tags.clone().into());
+        // DIRECT last: the app's site test offers 直连 as a row too, and
+        // the group's first member (a line) stays its default.
+        let mut members = input.pool.tags.clone();
+        members.push("DIRECT".into());
+        g.insert("proxies".into(), members.into());
         groups.push(Value::Object(g));
     }
     c.insert("proxy-groups".into(), groups.into());
