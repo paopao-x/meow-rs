@@ -346,7 +346,9 @@ pub struct Snapshot {
     pub queued_task_ids: Vec<String>,
 }
 
-/// Core → app: perform these click steps in a hidden webview.
+/// Core → app: perform these steps in a hidden webview. A `click` step is
+/// done on the page; an `api` step is sent by the page's browser (请求中继),
+/// with the browser's own login state and TLS.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ClickRequest {
     pub id: String,
@@ -373,6 +375,23 @@ pub struct ClickReport {
     pub password_field: bool,
     #[serde(default)]
     pub error: Option<String>,
+    /// An `api` step sent by the page's browser: the answer's status (0
+    /// when the browser did not get one).
+    #[serde(default)]
+    pub http_status: Option<u16>,
+    /// An `api` step: the answer's `Content-Type`.
+    #[serde(default)]
+    pub content_type: Option<String>,
+    /// An `api` step: the answer's body as text, at most 1 MiB.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The body was longer and was cut.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Values of the task's `response_field` variables the page read from
+    /// that answer.
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

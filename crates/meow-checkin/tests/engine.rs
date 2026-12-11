@@ -4,7 +4,7 @@
 mod support;
 
 use meow_checkin::clock::Clock;
-use meow_checkin::model::{Run, Snapshot, StepStatus, Trigger};
+use meow_checkin::model::{Run, Snapshot, Step, StepStatus, Trigger};
 use meow_checkin::{Access, Engine, EngineConfig, ErrorKind, SystemClock};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -586,6 +586,88 @@ async fn tasks_run_strictly_one_after_another() {
     assert!(snap.queued_task_ids.is_empty());
     assert_eq!(snap.runs.len(), 3);
     assert!(snap.runs.iter().all(|r| r.finished_at.is_some()));
+}
+
+#[tokio::test]
+async fn with_an_app_an_api_step_goes_out_from_the_hidden_page() {
+    let r = rig(|_| Reply::json(200, "{}")).await;
+    let id = add_task(
+        &r.engine,
+        "a",
+        HOME,
+        json!([
+            api_step("登录", "http://main.example.com/user/login", HOME),
+            api_step(
+                "签到",
+                "http://main.example.com/user/checkin?t={token}",
+                HOME
+            ),
+        ]),
+    );
+    r.engine
+        .save_variable(
+            &id,
+            "token",
+            &json!({"name": "token", "source": "auto", "from": "response_field",
+                    "key": "data.token", "url": "/user/login"}),
+            false,
+        )
+        .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen_by_app = Arc::clone(&seen);
+    let app = attach_app(&r.engine, move |request| {
+        seen_by_app.lock().unwrap().push(request.clone());
+        let name = request["steps"][0]["name"].as_str().unwrap();
+        Some(if name == "登录" {
+            json!({"found": true, "http_status": 200,
+                   "final_url": "http://main.example.com/user/login",
+                   "content_type": "application/json",
+                   "body": "{\"data\":{\"token\":\"tok-1\"}}",
+                   "variables": {"token": "tok-1"}})
+        } else {
+            json!({"found": true, "http_status": 200,
+                   "final_url": "http://main.example.com/user/checkin",
+                   "content_type": "application/json",
+                   "body": "{\"ret\":1,\"msg\":\"签到成功\"}"})
+        })
+    });
+    // The stream is what tells the core an app is there.
+    for _ in 0..100 {
+        if r.engine.clicks().attached() > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(r.engine.clicks().attached(), 1);
+    r.engine.run_task(&id, false).unwrap();
+    r.engine.run_pending().await;
+    app.abort();
+    let _ = app.await;
+
+    // The step was not sent by the core; the app's answer is the step.
+    assert!(r.server.paths().is_empty());
+    let run = run_of(&r.engine.snapshot(false), &id);
+    assert_eq!(statuses(&run), [StepStatus::Ok, StepStatus::Ok]);
+    assert_eq!(run.steps[0].http_status, Some(200));
+    assert_eq!(run.steps[1].summary, "200 · ret 1 · 签到成功");
+    let sent = seen.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    let second = &sent[1]["steps"][0];
+    assert_eq!(second["kind"], "api");
+    // A response_field value is in place for the step after it.
+    assert_eq!(
+        second["url"],
+        "http://main.example.com/user/checkin?t=tok-1"
+    );
+    // The browser supplies these itself; the core leaves them out.
+    let headers = second["headers"].as_object().unwrap();
+    assert!(!headers.contains_key("cookie"));
+    assert!(!headers.contains_key("user-agent"));
+    assert!(!headers.contains_key("origin"));
+    assert!(!headers.contains_key("referer"));
+    // Bytes always go as base64, text or not.
+    assert_eq!(second["body"], "YT0x");
+    assert_eq!(second["body_base64"], true);
 }
 
 #[tokio::test]
@@ -1683,26 +1765,41 @@ async fn a_task_deleted_while_it_runs_sends_nothing_more() {
             api_step("二", "http://main.example.com/2", HOME),
         ]),
     );
-    // The app is there and holds the click step until the task is gone.
+    // The app is there: the api step is relayed to it, and it holds the
+    // click step until the task is gone.
     let mut sub = r.engine.clicks().subscribe();
     r.engine.run_task(&id, false).unwrap();
     let running = {
         let engine = Arc::clone(&r.engine);
         tokio::spawn(async move { engine.run_pending().await })
     };
-    let request = sub.next().await.unwrap();
+    let api = sub.next().await.unwrap();
+    assert!(matches!(api.steps[0], Step::Api(_)));
+    r.engine
+        .report_click(
+            &api.id,
+            &json!({"step_id": api.steps[0].id(), "found": true,
+                    "http_status": 200, "body": "{}"}),
+        )
+        .unwrap();
+    let click = sub.next().await.unwrap();
     r.engine.delete_task(&id).unwrap();
     r.engine
         .report_click(
-            &request.id,
-            &json!({"step_id": request.steps[0].id(), "found": true}),
+            &click.id,
+            &json!({"step_id": click.steps[0].id(), "found": true}),
         )
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), running)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(r.server.paths(), ["/1"]);
+    // Relayed, so the core itself sent nothing; and the third step was
+    // never asked of the app.
+    assert!(r.server.paths().is_empty());
+    assert!(tokio::time::timeout(Duration::from_millis(300), sub.next())
+        .await
+        .is_err());
     let snap = r.engine.snapshot(false);
     assert!(snap.tasks.is_empty() && snap.runs.is_empty());
     assert_eq!(snap.running_task_id, None);

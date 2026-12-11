@@ -195,6 +195,11 @@ mod tests {
             final_url: None,
             password_field: false,
             error: None,
+            http_status: None,
+            content_type: None,
+            body: None,
+            truncated: false,
+            variables: Default::default(),
         }
     }
 

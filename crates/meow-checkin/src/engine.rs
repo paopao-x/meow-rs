@@ -30,9 +30,10 @@ use crate::store::{
     HISTORY_PER_TASK,
 };
 use crate::vars;
+use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1249,6 +1250,15 @@ impl Engine {
             defs: &task.variables,
             values: &values,
         };
+        // 请求中继: with an app attached, the step goes out from the hidden
+        // page's browser, so the login state, headers and TLS are the
+        // browser's. Light mode between wake-ups has no app: the core sends
+        // it itself, as before.
+        if self.clicks.attached() > 0 {
+            if let Some(result) = self.run_api_relayed(task, step, variables).await {
+                return result;
+            }
+        }
         let out = Outbound {
             connector: self.connector.as_ref(),
             access: task.access,
@@ -1266,6 +1276,127 @@ impl Engine {
             &out,
         )
         .await
+    }
+
+    /// Asks the app's hidden page to send [step]. `None`: no app took it
+    /// (gone mid-step), so the caller sends it itself.
+    async fn run_api_relayed(
+        &self,
+        task: &Task,
+        step: &ApiStep,
+        variables: Variables<'_>,
+    ) -> Option<StepResult> {
+        let relay = match replay::prepare_relay(step, variables, self.allow_private) {
+            Ok(relay) => relay,
+            Err(result) => return Some(result),
+        };
+        let first_url = relay.url.clone();
+        let page = site::parse_http_url(&step.page)
+            .or_else(|| site::parse_http_url(&task.home))
+            .map(|u| u.to_string())
+            .unwrap_or_default();
+        let filled = ApiStep {
+            id: step.id.clone(),
+            name: step.name.clone(),
+            method: relay.method,
+            url: relay.url.to_string(),
+            headers: relay.headers.into_iter().collect(),
+            // Bytes go as base64: a body is not always text.
+            body: (!relay.body.is_empty())
+                .then(|| base64::engine::general_purpose::STANDARD.encode(&relay.body)),
+            body_base64: !relay.body.is_empty(),
+            page,
+            recorded_status: step.recorded_status,
+            recorded_content_type: step.recorded_content_type.clone(),
+            enabled: step.enabled,
+        };
+        let request = ClickRequest {
+            id: format!("c{}", self.click_seq.fetch_add(1, Ordering::Relaxed) + 1),
+            task_id: task.id.clone(),
+            access: task.access,
+            policy: task.policy().map(str::to_string),
+            timeout_ms: self.config.click_timeout_ms,
+            steps: vec![Step::Api(filled)],
+        };
+        let report_wait =
+            Duration::from_millis(self.config.click_timeout_ms) + self.config.click_report_grace;
+        let report = match self
+            .clicks
+            .request(request, self.config.attach_wait, report_wait)
+            .await
+        {
+            ClickOutcome::NoApp => return None,
+            ClickOutcome::TimedOut => {
+                return Some(StepResult::new(
+                    &step.id,
+                    StepStatus::Failed,
+                    "应用没有回报这一步的结果。",
+                ));
+            }
+            ClickOutcome::Reported(report) => report,
+        };
+        if let Some(error) = report.error.as_deref().filter(|e| !e.trim().is_empty()) {
+            return Some(StepResult::new(&step.id, StepStatus::Failed, error));
+        }
+        // Values of response_field variables the page read: later steps see
+        // them as soon as this one is done.
+        self.apply_relay_values(task, &report.variables);
+        let relayed = replay::Relayed {
+            status: report.http_status.unwrap_or(0),
+            final_url: report.final_url.as_deref().and_then(site::parse_http_url),
+            content_type: report.content_type.clone(),
+            body: report.body.as_deref().unwrap_or("").as_bytes().to_vec(),
+            truncated: report.truncated,
+        };
+        Some(replay::judge_relayed(
+            step,
+            variables,
+            &self.markers,
+            &first_url,
+            &relayed,
+            self.allow_private,
+        ))
+    }
+
+    /// Takes values the hidden page read from a response for the task's
+    /// `auto` variables, under the same limits as a push from the app.
+    fn apply_relay_values(&self, task: &Task, values: &BTreeMap<String, String>) {
+        if values.is_empty() {
+            return;
+        }
+        let now = rfc3339(self.clock.now_utc());
+        let mut st = self.state.lock();
+        let Ok(known) = st.task(&task.id) else {
+            return;
+        };
+        let auto: Vec<String> = known
+            .variables
+            .iter()
+            .filter(|v| v.source == Source::Auto)
+            .map(|v| v.name.clone())
+            .collect();
+        let stored = st.secrets.entry(task.id.clone()).or_default();
+        let mut changed = false;
+        for (name, value) in values {
+            if value.is_empty() || value.len() > VALUE_MAX || !auto.contains(name) {
+                continue;
+            }
+            stored.values.insert(
+                name.clone(),
+                StoredValue {
+                    value: value.clone(),
+                    updated_at: now.clone(),
+                },
+            );
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        let mut w = Writes::default();
+        self.stage_secrets(&st, &mut w);
+        drop(st);
+        let _ = self.commit(w);
     }
 
     async fn run_click(&self, task: &Task, step: &ClickStep) -> StepResult {

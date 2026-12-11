@@ -267,6 +267,158 @@ pub fn prepare(
     })
 }
 
+/// A request for the hidden webview's browser to send: the step with its
+/// variables filled in, and without what the browser itself sets (cookies,
+/// User-Agent, Origin, Referer).
+pub struct RelayRequest {
+    pub method: String,
+    pub url: Url,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// What the browser answered; only what judging needs.
+pub struct Relayed {
+    /// 0: the browser got no answer (blocked, offline, timed out).
+    pub status: u16,
+    pub final_url: Option<Url>,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+    pub truncated: bool,
+}
+
+/// Set by the browser, which a page's script may not override.
+fn browser_owned_header(name: &str) -> bool {
+    name == "user-agent"
+        || name == "cookie"
+        || name == "cookie2"
+        || name == "host"
+        || name == "origin"
+        || name == "referer"
+        || name == "connection"
+        || name == "content-length"
+        || name == "accept-encoding"
+        || name == "accept-charset"
+        || name == "date"
+        || name == "dnt"
+        || name == "expect"
+        || name == "keep-alive"
+        || name == "te"
+        || name == "trailer"
+        || name == "transfer-encoding"
+        || name == "upgrade"
+        || name == "via"
+        || name == "set-cookie"
+        || name.starts_with("proxy-")
+        || name.starts_with("sec-")
+        || name.starts_with("access-control-request-")
+}
+
+/// Fills a step for the browser and refuses addresses the core would not
+/// contact itself.
+pub fn prepare_relay(
+    step: &ApiStep,
+    variables: Variables<'_>,
+    allow_private: bool,
+) -> std::result::Result<RelayRequest, StepResult> {
+    let refuse = |sentence: String| StepResult {
+        step_id: step.id.clone(),
+        status: StepStatus::Failed,
+        http_status: None,
+        summary: sentence,
+    };
+    let prepared =
+        prepare(step, variables, "", &Jar::default()).map_err(|sentence| refuse(sentence))?;
+    let request = prepared.request;
+    if !allow_private && site::is_internal_host(&site::host_of(&request.url)) {
+        return Err(refuse(PRIVATE_SENTENCE.to_string()));
+    }
+    Ok(RelayRequest {
+        method: request.method,
+        url: request.url,
+        headers: request
+            .headers
+            .into_iter()
+            .filter(|(name, _)| !browser_owned_header(name))
+            .collect(),
+        body: request.body,
+    })
+}
+
+/// Judges the browser's answer the same way [`replay`] judges the core's
+/// own: login loss first, then the status and a few words of the body.
+pub fn judge_relayed(
+    step: &ApiStep,
+    variables: Variables<'_>,
+    markers: &Markers,
+    first_url: &Url,
+    relayed: &Relayed,
+    allow_private: bool,
+) -> StepResult {
+    if relayed.status == 0 {
+        return failed(step, None, "页面没有拿到响应。".to_string());
+    }
+    let mut redirected_to = None;
+    let mut jumped = None;
+    if let Some(final_url) = &relayed.final_url {
+        if !allow_private && site::is_internal_host(&site::host_of(final_url)) {
+            return failed(step, Some(relayed.status), PRIVATE_SENTENCE.to_string());
+        }
+        if final_url != first_url {
+            redirected_to = Some(final_url.clone());
+        }
+        let (from, to) = (site::host_of(first_url), site::host_of(final_url));
+        if to != from {
+            jumped = Some(final_url.host_str().unwrap_or("").to_string());
+        }
+    }
+    let response = Response {
+        status: relayed.status,
+        headers: relayed
+            .content_type
+            .as_ref()
+            .map(|c| vec![("content-type".to_string(), c.clone())])
+            .unwrap_or_default(),
+        body: relayed.body.clone(),
+        truncated: relayed.truncated,
+    };
+    let observation = Observation {
+        status: relayed.status,
+        request_url: first_url,
+        redirected_to: redirected_to.as_ref(),
+        content_type: relayed.content_type.as_deref(),
+        body: &relayed.body,
+        recorded_status: step.recorded_status,
+        recorded_content_type: step.recorded_content_type.as_deref(),
+    };
+    if expiry::looks_logged_out(&observation, markers) {
+        return StepResult {
+            step_id: step.id.clone(),
+            status: StepStatus::LoggedOut,
+            http_status: Some(relayed.status),
+            summary: format!("{} · 登录失效，需要重新登录", relayed.status),
+        };
+    }
+    let mut parts = vec![relayed.status.to_string()];
+    if let Some(host) = jumped {
+        parts.push(format!("跳转到了 {host}"));
+    }
+    let d = digest(&response);
+    if !d.is_empty() {
+        parts.push(d);
+    }
+    StepResult {
+        step_id: step.id.clone(),
+        status: if (200..300).contains(&relayed.status) {
+            StepStatus::Ok
+        } else {
+            StepStatus::Failed
+        },
+        http_status: Some(relayed.status),
+        summary: redact(parts.join(" · "), variables),
+    }
+}
+
 enum Hop {
     /// Same origin.
     Full,
@@ -976,5 +1128,129 @@ mod tests {
         let mut gz = resp("text/plain", "\u{1f}\u{8b}garbage");
         gz.headers.push(("content-encoding".into(), "gzip".into()));
         assert_eq!(digest(&gz), "");
+    }
+
+    #[test]
+    fn the_browser_relay_leaves_out_what_the_browser_sets() {
+        let defs = [auto("cookie", AutoFrom::CookieHeader, None), manual("uid")];
+        let vals = values(&[("cookie", "sid=1; uid=7"), ("uid", "10 293")]);
+        let s = step(
+            "https://main.example.com/user/checkin?u={uid}",
+            &[
+                ("cookie", "{cookie}"),
+                ("x-requested-with", "XMLHttpRequest"),
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("user-agent", "stored"),
+            ],
+            Some("a=1&u={uid}"),
+        );
+        let relay = prepare_relay(
+            &s,
+            Variables {
+                home: HOME,
+                defs: &defs,
+                values: &vals,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            relay.url.as_str(),
+            "https://main.example.com/user/checkin?u=10%20293"
+        );
+        let names: Vec<&str> = relay.headers.iter().map(|(n, _)| n.as_str()).collect();
+        for own in [
+            "cookie",
+            "user-agent",
+            "origin",
+            "referer",
+            "content-length",
+        ] {
+            assert!(!names.contains(&own), "{own} must be the browser's");
+        }
+        assert!(names.contains(&"x-requested-with"));
+        assert_eq!(relay.body, b"a=1&u=10%20293");
+    }
+
+    #[test]
+    fn the_browser_relay_refuses_this_machine_and_private_networks() {
+        let s = step("http://127.0.0.1/x", &[], None);
+        let Err(err) = prepare_relay(
+            &s,
+            Variables {
+                home: HOME,
+                defs: &[],
+                values: &BTreeMap::new(),
+            },
+            false,
+        ) else {
+            panic!("a private address must be refused");
+        };
+        assert_eq!(err.summary, PRIVATE_SENTENCE);
+    }
+
+    #[test]
+    fn a_relayed_answer_is_judged_like_the_cores_own() {
+        let defs = [auto("cookie", AutoFrom::CookieHeader, None)];
+        let vals = values(&[("cookie", "sid=SECRETVALUE")]);
+        let vars = Variables {
+            home: HOME,
+            defs: &defs,
+            values: &vals,
+        };
+        let first = site::parse_http_url("https://main.example.com/user/checkin").unwrap();
+        let markers = Markers::default();
+        let ok = judge_relayed(
+            &step("https://main.example.com/user/checkin", &[], None),
+            vars,
+            &markers,
+            &first,
+            &Relayed {
+                status: 200,
+                final_url: Some(first.clone()),
+                content_type: Some("application/json".into()),
+                body: "{\"ret\":1,\"msg\":\"获得了 312 MB 流量\"}"
+                    .as_bytes()
+                    .to_vec(),
+                truncated: false,
+            },
+            false,
+        );
+        assert_eq!(ok.status, StepStatus::Ok);
+        assert_eq!(ok.summary, "200 · ret 1 · 获得了 312 MB 流量");
+
+        let failed = judge_relayed(
+            &step("https://main.example.com/user/checkin", &[], None),
+            vars,
+            &markers,
+            &first,
+            &Relayed {
+                status: 500,
+                final_url: Some(first.clone()),
+                content_type: Some("text/plain".into()),
+                body: b"boom".to_vec(),
+                truncated: false,
+            },
+            false,
+        );
+        assert_eq!(failed.status, StepStatus::Failed);
+
+        let login = site::parse_http_url("https://main.example.com/auth/login").unwrap();
+        let out = judge_relayed(
+            &step("https://main.example.com/user/checkin", &[], None),
+            vars,
+            &markers,
+            &first,
+            &Relayed {
+                status: 200,
+                final_url: Some(login),
+                content_type: Some("text/html".into()),
+                body: b"<html></html>".to_vec(),
+                truncated: false,
+            },
+            false,
+        );
+        assert_eq!(out.status, StepStatus::LoggedOut);
+        assert_eq!(out.http_status, Some(200));
     }
 }
