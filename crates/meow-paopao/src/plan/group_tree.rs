@@ -1382,39 +1382,72 @@ fn custom_groups(
     lines: &[String],
     exists: &dyn Fn(&str) -> bool,
 ) -> Vec<GroupSpec> {
-    s.custom_groups
-        .iter()
-        .map(|c| {
-            // Hand-picked lines: the group holds exactly these (that are
-            // still there), not the generated members.
-            let mut all = if c.nodes.is_empty() {
-                members.to_vec()
-            } else {
-                c.nodes
-                    .iter()
-                    .filter(|m| lines.contains(m))
-                    .cloned()
-                    .collect()
-            };
-            // Each outlet once (B25).
-            for m in c.extras.iter().filter(|m| exists(m)) {
-                if !all.contains(m) {
-                    all.push(m.clone());
-                }
+    let mut out = Vec::new();
+    for c in &s.custom_groups {
+        // Hand-picked lines: the group holds exactly these (that are
+        // still there), not the generated members.
+        let mut all = if c.nodes.is_empty() {
+            members.to_vec()
+        } else {
+            c.nodes
+                .iter()
+                .filter(|m| lines.contains(m))
+                .cloned()
+                .collect()
+        };
+        // Each outlet once (B25).
+        for m in c.extras.iter().filter(|m| exists(m)) {
+            if !all.contains(m) {
+                all.push(m.clone());
             }
-            let fallback = match &c.pick {
-                Some(p) if all.contains(p) => p.clone(),
-                _ if all.iter().any(|m| m == outbound_tags::PROXY) => outbound_tags::PROXY.into(),
-                _ => all.first().cloned().unwrap_or_else(|| "DIRECT".to_owned()),
-            };
-            let tag = c.tag();
-            let pick = pick_of(s, &tag, &all, &fallback);
-            let mut spec = GroupSpec::new(&tag, &c.name, GroupKind::Select, all);
-            spec.pick = Some(pick);
-            spec.badge = Some(BADGE_CUSTOM);
-            spec
-        })
-        .collect()
+        }
+        let tag = c.tag();
+        let label = if c.note.is_empty() {
+            c.name.clone()
+        } else {
+            format!("{}（{}）", c.name, c.note)
+        };
+        // A group made from a speed test offers its picked lines' 智能选择 /
+        // 负载均衡 / 速度最快 beside the lines themselves.
+        let mut modes: Vec<String> = Vec::new();
+        if !c.nodes.is_empty() && all.len() >= 2 {
+            for (suffix, kind, name) in [
+                (group_child::AUTO, GroupKind::Smart, SMART_CHILD_NAME),
+                (
+                    group_child::BALANCE,
+                    GroupKind::Balance,
+                    child_name(group_child::BALANCE),
+                ),
+                (
+                    group_child::FASTEST,
+                    GroupKind::Fastest,
+                    child_name(group_child::FASTEST),
+                ),
+            ] {
+                let child_tag = format!("{tag}{suffix}");
+                let mut child =
+                    GroupSpec::new(&child_tag, &format!("{label} · {name}"), kind, all.clone());
+                child.short = Some(name.to_owned());
+                child.card = false;
+                out.push(child);
+                modes.push(child_tag);
+            }
+        }
+        let fallback = match &c.pick {
+            Some(p) if all.contains(p) || modes.contains(p) => p.clone(),
+            _ if modes.first().is_some() => modes[0].clone(),
+            _ if all.iter().any(|m| m == outbound_tags::PROXY) => outbound_tags::PROXY.into(),
+            _ => all.first().cloned().unwrap_or_else(|| "DIRECT".to_owned()),
+        };
+        let choices: Vec<String> = modes.iter().chain(all.iter()).cloned().collect();
+        let pick = pick_of(s, &tag, &choices, &fallback);
+        let mut spec = GroupSpec::new(&tag, &label, GroupKind::Select, all);
+        spec.modes = modes;
+        spec.pick = Some(pick);
+        spec.badge = Some(BADGE_CUSTOM);
+        out.push(spec);
+    }
+    out
 }
 
 /// Drops any member that leads back to a group already on the way (a

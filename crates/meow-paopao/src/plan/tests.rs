@@ -388,6 +388,8 @@ fn a_user_policy_is_generated_like_the_built_in_ones() {
         name: "公司".into(),
         extras: s(&["iface:utun6", "ssh:gone"]),
         nodes: vec![],
+        site: String::new(),
+        note: String::new(),
         pick: Some("iface:utun6".into()),
     };
     let t = build_with(&ProxySettings {
@@ -411,6 +413,8 @@ fn a_user_policy_is_generated_like_the_built_in_ones() {
         name: "普通".into(),
         extras: vec![],
         nodes: vec![],
+        site: String::new(),
+        note: String::new(),
         pick: None,
     };
     let t = build_with(&ProxySettings {
@@ -434,6 +438,8 @@ fn no_lines_yet_still_has_the_users_policies() {
             name: "公司".into(),
             extras: s(&["iface:en0"]),
             nodes: vec![],
+            site: String::new(),
+            note: String::new(),
             pick: None,
         }],
         ..ProxySettings::default()
@@ -1230,6 +1236,8 @@ fn b25_edits_only_on_editable_groups_outlets_once() {
             name: "Co".into(),
             extras: s(&["iface:en1", "iface:en1"]),
             nodes: vec![],
+            site: String::new(),
+            note: String::new(),
             pick: None,
         }],
         ..ProxySettings::default()

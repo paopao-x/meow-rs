@@ -444,6 +444,11 @@ pub struct CustomGroup {
     /// Hand-picked lines: when not empty the group holds exactly these
     /// lines (in this order), not the generated members.
     pub nodes: Vec<String>,
+    /// The site this group was made for (a domain or address); empty for
+    /// groups made by hand. Its identity, never the label.
+    pub site: String,
+    /// An optional remark shown beside the site: "example.com（看视频）".
+    pub note: String,
     /// What it uses by default (one of its members); None = 节点选择.
     pub pick: Option<String>,
 }
@@ -464,6 +469,12 @@ impl CustomGroup {
         if !self.nodes.is_empty() {
             m.insert("nodes".into(), self.nodes.clone().into());
         }
+        if !self.site.is_empty() {
+            m.insert("site".into(), self.site.clone().into());
+        }
+        if !self.note.is_empty() {
+            m.insert("note".into(), self.note.clone().into());
+        }
         insert_opt(&mut m, "pick", self.pick.as_ref());
         Value::Object(m)
     }
@@ -480,6 +491,12 @@ impl CustomGroup {
             name,
             extras: outlets(o.get("extras")),
             nodes: lines(o.get("nodes")),
+            site: string_field(o.get("site"))
+                .map(|s| trim(&s).to_owned())
+                .unwrap_or_default(),
+            note: string_field(o.get("note"))
+                .map(|s| trim(&s).to_owned())
+                .unwrap_or_default(),
             pick: string_field(o.get("pick")),
         })
     }

@@ -63,7 +63,18 @@ fn hand_picked_nodes_are_the_group_and_missing_ones_dropped() {
         "nodes": ["香港 1", "美国 1", "不存在的节点"],
     }]));
     let g = group(&out, "group:sp1");
-    assert_eq!(members(&g), vec!["香港 1", "美国 1"]);
+    let all = members(&g);
+    // The picked lines, and their 智能选择 / 负载均衡 / 速度最快.
+    for line in ["香港 1", "美国 1"] {
+        assert!(all.iter().any(|m| m == line), "{line} in {all:?}");
+    }
+    for mode in ["~auto", "~balance", "~fastest"] {
+        assert!(
+            all.iter().any(|m| m == &format!("group:sp1{mode}")),
+            "{mode} in {all:?}"
+        );
+    }
+    assert!(!all.iter().any(|m| m == "不存在的节点"));
 }
 
 #[test]
@@ -74,9 +85,27 @@ fn hand_picked_nodes_keep_their_order_and_first_default() {
         "nodes": ["美国 2", "日本 1", "美国 2"],
     }]));
     let g = group(&out, "group:sp1");
-    assert_eq!(members(&g), vec!["美国 2", "日本 1"]);
-    // The first member is what the group uses until picked otherwise.
-    assert_eq!(g["proxies"][0], "美国 2");
+    let all = members(&g);
+    let lines: Vec<&String> = all
+        .iter()
+        .filter(|m| !m.starts_with("group:sp1~"))
+        .collect();
+    assert_eq!(lines, vec!["美国 2", "日本 1"]);
+    // 智能选择 is what the group uses until picked otherwise.
+    assert_eq!(g["proxies"][0], "group:sp1~auto");
+}
+
+#[test]
+fn a_note_shows_beside_the_site_in_the_label() {
+    let out = run(json!([{
+        "id": "sp1",
+        "name": "example.com",
+        "note": "看视频",
+        "site": "example.com",
+        "nodes": ["香港 1", "美国 1"],
+    }]));
+    let g = out.tree.by_tag("group:sp1").expect("group");
+    assert_eq!(g.label, "example.com（看视频）");
 }
 
 #[test]
