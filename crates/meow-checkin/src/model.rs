@@ -400,3 +400,36 @@ pub struct RuleCheck {
     pub variables: Vec<VariableDef>,
     pub warnings: Vec<RuleWarning>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(id: &str, minute: u16, end: Option<u16>) -> Task {
+        Task {
+            id: id.into(),
+            name: id.into(),
+            home: "https://x.example/".into(),
+            access: Access::Direct,
+            proxy_policy: None,
+            minute_of_day: minute,
+            schedule_end_minute: end,
+            enabled: true,
+            subscription_id: None,
+            steps: vec![],
+            variables: vec![],
+        }
+    }
+
+    #[test]
+    fn the_days_due_minute_is_the_apps() {
+        // The app draws the same minute to know how long a hidden run
+        // stays (proxy_dev_shell/test/checkin_autostart_test.dart).
+        assert_eq!(task("main", 510, Some(600)).due_minute("2026-10-12"), 515);
+        assert_eq!(
+            task("backup", 510, Some(1440)).due_minute("2026-10-12"),
+            903
+        );
+        assert_eq!(task("main", 510, None).due_minute("2026-10-12"), 510);
+    }
+}
