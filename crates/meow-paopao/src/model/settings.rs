@@ -441,6 +441,9 @@ pub struct CustomGroup {
     pub name: String,
     /// Extra outlets ([`is_extra_outlet`]).
     pub extras: Vec<String>,
+    /// Hand-picked lines: when not empty the group holds exactly these
+    /// lines (in this order), not the generated members.
+    pub nodes: Vec<String>,
     /// What it uses by default (one of its members); None = 节点选择.
     pub pick: Option<String>,
 }
@@ -458,6 +461,9 @@ impl CustomGroup {
         if !self.extras.is_empty() {
             m.insert("extras".into(), self.extras.clone().into());
         }
+        if !self.nodes.is_empty() {
+            m.insert("nodes".into(), self.nodes.clone().into());
+        }
         insert_opt(&mut m, "pick", self.pick.as_ref());
         Value::Object(m)
     }
@@ -473,6 +479,7 @@ impl CustomGroup {
             id,
             name,
             extras: outlets(o.get("extras")),
+            nodes: lines(o.get("nodes")),
             pick: string_field(o.get("pick")),
         })
     }
@@ -1136,6 +1143,18 @@ fn outlets(v: Option<&Value>) -> Vec<String> {
         .map(dart_str)
         .filter(|x| is_extra_outlet(x))
         .collect()
+}
+
+/// Hand-picked line tags: non-empty, trimmed, each once (in order).
+fn lines(v: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in list(v).iter().map(dart_str) {
+        let s = trim(&s);
+        if !s.is_empty() && !out.iter().any(|x| x == s) {
+            out.push(s.to_owned());
+        }
+    }
+    out
 }
 
 fn insert_opt(m: &mut Map<String, Value>, key: &str, v: Option<&String>) {

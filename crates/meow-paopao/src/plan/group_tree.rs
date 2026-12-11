@@ -400,7 +400,12 @@ pub(super) fn build_group_tree_with_dns(input: &TreeInput<'_>, dns_groups: &[Str
         );
         select.pick = Some(pick);
         let mut all = vec![select];
-        all.extend(custom_groups(s, &own_base(extras), &outlet_there));
+        all.extend(custom_groups(
+            s,
+            &own_base(extras),
+            input.lines,
+            &outlet_there,
+        ));
         return tree_without_loops(with_group_use(s, all));
     }
 
@@ -430,7 +435,12 @@ pub(super) fn build_group_tree_with_dns(input: &TreeInput<'_>, dns_groups: &[Str
                 spec
             })
             .collect();
-        all.extend(custom_groups(s, &own_base(extras), &outlet_there));
+        all.extend(custom_groups(
+            s,
+            &own_base(extras),
+            input.lines,
+            &outlet_there,
+        ));
         return tree_without_loops(with_group_use(s, all));
     }
 
@@ -647,7 +657,7 @@ pub(super) fn build_group_tree_with_dns(input: &TreeInput<'_>, dns_groups: &[Str
     own_members.extend(region_tags.iter().cloned());
     own_members.extend(kind_tags.iter().cloned());
     own_members.extend(extras.iter().cloned());
-    let own = custom_groups(s, &own_members, &outlet_there);
+    let own = custom_groups(s, &own_members, input.lines, &outlet_there);
     let mut all = built;
     all.extend(own);
     all.extend(b.children);
@@ -1369,12 +1379,23 @@ fn edited(
 fn custom_groups(
     s: &ProxySettings,
     members: &[String],
+    lines: &[String],
     exists: &dyn Fn(&str) -> bool,
 ) -> Vec<GroupSpec> {
     s.custom_groups
         .iter()
         .map(|c| {
-            let mut all = members.to_vec();
+            // Hand-picked lines: the group holds exactly these (that are
+            // still there), not the generated members.
+            let mut all = if c.nodes.is_empty() {
+                members.to_vec()
+            } else {
+                c.nodes
+                    .iter()
+                    .filter(|m| lines.contains(m))
+                    .cloned()
+                    .collect()
+            };
             // Each outlet once (B25).
             for m in c.extras.iter().filter(|m| exists(m)) {
                 if !all.contains(m) {
@@ -1384,7 +1405,7 @@ fn custom_groups(
             let fallback = match &c.pick {
                 Some(p) if all.contains(p) => p.clone(),
                 _ if all.iter().any(|m| m == outbound_tags::PROXY) => outbound_tags::PROXY.into(),
-                _ => all.first().cloned().unwrap_or_default(),
+                _ => all.first().cloned().unwrap_or_else(|| "DIRECT".to_owned()),
             };
             let tag = c.tag();
             let pick = pick_of(s, &tag, &all, &fallback);
