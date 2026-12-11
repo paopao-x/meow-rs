@@ -382,7 +382,7 @@ pub struct ClickReport {
     /// An `api` step: the answer's `Content-Type`.
     #[serde(default)]
     pub content_type: Option<String>,
-    /// An `api` step: the answer's body as text, at most 1 MiB.
+    /// An `api` step: the answer's body as text, at most 256 KiB.
     #[serde(default)]
     pub body: Option<String>,
     /// The body was longer and was cut.
