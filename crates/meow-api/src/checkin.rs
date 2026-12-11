@@ -240,6 +240,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(
         )
         .route("/checkin/tasks/{id}/steps", put(save_steps))
         .route("/checkin/tasks/{id}/run", post(run_task))
+        .route("/checkin/tasks/{id}/resume", post(resume_run))
         .route("/checkin/tasks/{id}/runs", get(task_runs))
         .route("/checkin/tasks/{id}/rule", get(export_rule))
         // One route for the three: `POST …/variables/values` is the push,
@@ -414,6 +415,11 @@ async fn run_task(State(engine): Checkin, Path(id): Path<String>, body: Bytes) -
 async fn run_all(State(engine): Checkin) -> Response {
     engine.run_all();
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// 自动登录's second attempt: the latest run starts over in place.
+async fn resume_run(State(engine): Checkin, Path(id): Path<String>) -> Response {
+    done(engine.resume_run(&id))
 }
 
 async fn report_click(

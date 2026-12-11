@@ -89,6 +89,9 @@ struct Job {
     trigger: Trigger,
     /// Only the click steps the latest run left as `needs_app`.
     resume: bool,
+    /// The latest run starts over in place (自动登录's second attempt):
+    /// the same run entry, every step from the start.
+    resume_all: bool,
 }
 
 /// A failed scheduled run that will be tried again: when, how many times
@@ -904,6 +907,7 @@ impl Engine {
                 Trigger::Manual
             },
             resume: false,
+            resume_all: false,
         };
         let queued = self.enqueue(&mut st, job);
         drop(st);
@@ -913,7 +917,35 @@ impl Engine {
         Ok(())
     }
 
-    /// 现在全部执行: every enabled task that can run, in tab order.
+    /// Continues the task's latest finished run in place: the same entry in
+    /// 状态 and the run log, every step from the start. 自动登录 uses this so
+    /// a login and its re-run are one run, not two. Refused while the task
+    /// is running or queued, and before it has ever run.
+    pub fn resume_run(&self, id: &str) -> Result<()> {
+        let mut st = self.state.lock();
+        st.task(id)?;
+        let Some(run) = st.runs.get(id) else {
+            return Err(CheckinError::conflict("这个任务还没有运行过。"));
+        };
+        if run.finished_at.is_none() {
+            return Err(CheckinError::conflict("这个任务正在运行。"));
+        }
+        if st.running.as_deref() == Some(id) || st.queue.iter().any(|j| j.task_id == id) {
+            return Err(CheckinError::conflict("这个任务正在运行。"));
+        }
+        let job = Job {
+            task_id: id.to_string(),
+            trigger: run.trigger,
+            resume: false,
+            resume_all: true,
+        };
+        let queued = self.enqueue(&mut st, job);
+        drop(st);
+        if queued {
+            self.changed();
+        }
+        Ok(())
+    }
     /// Returns how many were queued. A task without steps is left out, as
     /// the schedule leaves it out: its run would do nothing and still
     /// count as today's.
@@ -931,6 +963,7 @@ impl Engine {
                 task_id,
                 trigger: Trigger::Manual,
                 resume: false,
+                resume_all: false,
             };
             if self.enqueue(&mut st, job) {
                 queued += 1;
@@ -981,6 +1014,7 @@ impl Engine {
                 task_id: id.clone(),
                 trigger: Trigger::Retry,
                 resume: false,
+                resume_all: false,
             };
             if self.enqueue(&mut st, job) {
                 queued.push(id);
@@ -1019,6 +1053,7 @@ impl Engine {
                 task_id: task_id.clone(),
                 trigger,
                 resume: false,
+                resume_all: false,
             };
             if self.enqueue(&mut st, job) {
                 queued.push(task_id);
@@ -1049,6 +1084,7 @@ impl Engine {
                     task_id: t.id.clone(),
                     trigger: run.trigger,
                     resume: true,
+                    resume_all: false,
                 })
             })
             .collect();
@@ -1103,7 +1139,18 @@ impl Engine {
                 self.changed();
                 return;
             };
-            let run = if job.resume {
+            let run = if job.resume_all {
+                st.runs
+                    .get(&task.id)
+                    .filter(|r| r.finished_at.is_some())
+                    .map(|r| {
+                        let mut r = r.clone();
+                        r.finished_at = None;
+                        r.error = None;
+                        r.steps.clear();
+                        r
+                    })
+            } else if job.resume {
                 match st.runs.get(&task.id) {
                     Some(r)
                         if r.finished_at.is_some()
@@ -1178,7 +1225,16 @@ impl Engine {
                 mark_done(&mut st.done, &run.task_id, &run.day);
             }
             let history = st.history.entry(run.task_id.clone()).or_default();
-            history.push(run.clone());
+            // A resumed run is the one it continues, not another entry.
+            let replaced = job.resume_all
+                && history
+                    .last()
+                    .is_some_and(|last| last.started_at == run.started_at);
+            if replaced {
+                *history.last_mut().expect("just checked") = run.clone();
+            } else {
+                history.push(run.clone());
+            }
             let over = history.len().saturating_sub(HISTORY_PER_TASK);
             if over > 0 {
                 history.drain(..over);

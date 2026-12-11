@@ -589,6 +589,40 @@ async fn tasks_run_strictly_one_after_another() {
 }
 
 #[tokio::test]
+async fn a_resumed_run_is_the_same_run_started_over() {
+    let r = rig(|_| Reply::json(200, "{}")).await;
+    let id = add_task(
+        &r.engine,
+        "a",
+        HOME,
+        json!([api_step("签到", "http://main.example.com/checkin", HOME)]),
+    );
+    r.engine.run_task(&id, false).unwrap();
+    r.engine.run_pending().await;
+    let first = run_of(&r.engine.snapshot(false), &id);
+    assert_eq!(r.server.paths(), ["/checkin"]);
+
+    // 自动登录's second attempt: the same run, steps again.
+    r.engine.resume_run(&id).unwrap();
+    r.engine.run_pending().await;
+    let after = run_of(&r.engine.snapshot(false), &id);
+    assert_eq!(after.started_at, first.started_at);
+    assert_eq!(statuses(&after), [StepStatus::Ok]);
+    assert_eq!(r.server.paths(), ["/checkin", "/checkin"]);
+    // The run log holds one run, not the failed one and a second.
+    assert_eq!(r.engine.history(&id).unwrap().len(), 1);
+
+    // Nothing has run yet: not resumable.
+    let never = add_task(
+        &r.engine,
+        "b",
+        HOME,
+        json!([api_step("签到", "http://main.example.com/b", HOME)]),
+    );
+    assert!(r.engine.resume_run(&never).is_err());
+}
+
+#[tokio::test]
 async fn with_an_app_an_api_step_goes_out_from_the_hidden_page() {
     let r = rig(|_| Reply::json(200, "{}")).await;
     let id = add_task(
