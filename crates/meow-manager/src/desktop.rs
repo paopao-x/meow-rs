@@ -263,15 +263,34 @@ impl DesktopCore {
     /// A core left running by an earlier run of the tray (it crashed, was
     /// updated): taken on as it runs (no gap), not started again.
     fn adopt(&mut self) {
-        let helper_running = self.helper.as_ref().and_then(HelperClient::running_status);
+        let helper_was_tun = self.helper.is_some()
+            && Manager::read_keys(&self.helper_run().config)
+                .get("tun")
+                .is_some_and(|t| t["enable"] == true);
+        let mut helper_running = self.helper.as_ref().and_then(HelperClient::running_status);
+        // At Windows login the tray can start before the PaoPaoCore service
+        // has created its pipe. Wait briefly when the previous TUN run proves
+        // the helper is installed; otherwise start() would launch an
+        // unprivileged user core with the service config.
+        if helper_running.is_none()
+            && helper_was_tun
+            && self.helper.as_ref().is_some_and(|h| !h.installed())
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+                if self.helper.as_ref().is_some_and(HelperClient::installed) {
+                    helper_running = self.helper.as_ref().and_then(HelperClient::running_status);
+                    break;
+                }
+            }
+        }
         // The first helper query can fail too, before on_helper has ever
         // been set. Retain a previous TUN run provisionally until status
         // confirms exit; otherwise boot may replace a healthy service core.
         let helper_unresolved = helper_running.is_none()
             && self.helper.as_ref().is_some_and(HelperClient::installed)
-            && Manager::read_keys(&self.helper_run().config)
-                .get("tun")
-                .is_some_and(|t| t["enable"] == true);
+            && helper_was_tun;
         if helper_running == Some(true) || helper_unresolved {
             self.on_helper = true;
             self.run_dir = Some(self.helper_run().dir);
@@ -417,7 +436,13 @@ impl Core for DesktopCore {
         let tun = Manager::read_keys(&run.config)
             .get("tun")
             .is_some_and(|t| t["enable"] == true);
-        let helper = tun && self.helper.as_ref().is_some_and(HelperClient::installed);
+        // A TUN run with a configured helper belongs to that helper even if
+        // its pipe is still starting. Falling back to the user's core would
+        // run the service config without the privilege needed for TUN.
+        let helper = tun
+            && self.helper.is_some()
+            && (run.dir == self.helper_run().dir
+                || self.helper.as_ref().is_some_and(HelperClient::installed));
         // One core at a time: the other one goes first.
         self.stop_child();
         self.stop_helper();
@@ -520,7 +545,7 @@ impl Core for DesktopCore {
     }
 
     fn place(&self, tun: bool) -> Option<Run> {
-        let helper = self.helper.as_ref().is_some_and(HelperClient::installed);
+        let helper = self.helper.is_some();
         Some(if tun && helper {
             self.helper_run()
         } else {

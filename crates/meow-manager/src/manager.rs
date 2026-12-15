@@ -332,7 +332,15 @@ impl Manager {
             tracing::info!("manager: the system proxy of an earlier run put back");
         }
         if self.saved.launch_at_login && self.saved.core && self.saved.run.is_some() {
+            // A transient boot failure (for example the Windows helper pipe
+            // not ready yet) must not turn the user's 内核 switch off. Keep
+            // the preference so the next login retries.
+            let wanted_core = self.saved.core;
             if let Err(e) = self.start(None, None) {
+                if wanted_core && !self.saved.core {
+                    self.saved.core = true;
+                    self.save();
+                }
                 tracing::warn!("manager: the core did not come up: {e:?}");
             }
         }
@@ -1190,6 +1198,31 @@ pub(crate) mod tests {
         rig.core.take();
         rig.manager().boot();
         assert!(rig.core.take().is_empty());
+    }
+
+    #[test]
+    fn failed_boot_restore_keeps_the_core_switch_on() {
+        let rig = Rig::new();
+        let mut m = rig.manager();
+        m.start(Some(rig.run()), Some(true)).unwrap();
+        m.set(Patch {
+            launch_at_login: Some(true),
+            ..Patch::default()
+        })
+        .unwrap();
+        rig.core.take();
+        rig.proxy.take();
+        *rig.up.lock().unwrap() = false;
+        *rig.refuse.lock().unwrap() = Some("mixed-port".into());
+
+        let mut next = rig.manager();
+        next.boot();
+
+        assert!(
+            next.saved().core,
+            "a failed login restore must remain retryable"
+        );
+        assert!(next.status()["running"] == false);
     }
 
     #[test]
