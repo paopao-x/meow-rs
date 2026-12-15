@@ -132,6 +132,7 @@ fn the_users_two_examples() {
         [
             "DIRECT",
             "REJECT",
+            "policy:ai@proxy",
             "policy:ai@auto~auto",
             "region:JP",
             "policy:ai@region:US"
@@ -139,7 +140,7 @@ fn the_users_two_examples() {
     );
     assert_eq!(
         out.tree.plain_members("policy:ai"),
-        ["DIRECT", "REJECT", "auto", "region:JP", US]
+        ["DIRECT", "REJECT", "proxy", "auto", "region:JP", US]
     );
 }
 
@@ -243,7 +244,9 @@ fn without_any_use_the_config_is_as_before() {
         copies,
         [
             "policy:ai@auto~auto",
+            "policy:ai@proxy",
             "policy:google@auto~auto",
+            "policy:google@proxy",
             "policy:youtube@auto~fastest"
         ]
     );

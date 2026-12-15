@@ -690,6 +690,7 @@
             "policy:google@auto~auto",
             "DIRECT",
             "REJECT",
+            "policy:google@proxy",
             "region:TW",
             "region:JP",
             "region:SG",
@@ -704,6 +705,7 @@
             "policy:ai@region:US~sticky",
             "DIRECT",
             "REJECT",
+            "policy:ai@proxy",
             "policy:ai@auto~auto",
             "region:TW",
             "region:JP",
@@ -1342,6 +1344,18 @@
           "url": "https://www.gstatic.com/generate_204"
         },
         {
+          "name": "policy:google@proxy",
+          "type": "select",
+          "proxies": [
+            "policy:google@auto~auto",
+            "region:TW",
+            "region:JP",
+            "region:SG",
+            "region:US",
+            "region:other"
+          ]
+        },
+        {
           "name": "policy:ai@auto~auto",
           "type": "smart",
           "proxies": [
@@ -1364,6 +1378,18 @@
             "无名节点"
           ],
           "url": "https://www.gstatic.com/generate_204"
+        },
+        {
+          "name": "policy:ai@proxy",
+          "type": "select",
+          "proxies": [
+            "policy:ai@auto~auto",
+            "region:TW",
+            "region:JP",
+            "region:SG",
+            "region:US",
+            "region:other"
+          ]
         },
         {
           "name": "policy:youtube@auto~fastest",
@@ -2159,6 +2185,7 @@
           "members": [
             "DIRECT",
             "REJECT",
+            "policy:google@proxy",
             "policy:google@auto~auto",
             "region:TW",
             "region:JP",
@@ -2177,6 +2204,7 @@
           "members": [
             "DIRECT",
             "REJECT",
+            "policy:ai@proxy",
             "policy:ai@auto~auto",
             "region:TW",
             "region:JP",
@@ -2933,6 +2961,22 @@
           "origin": "auto"
         },
         {
+          "tag": "policy:google@proxy",
+          "label": "🚀 节点选择",
+          "kind": "select",
+          "members": [
+            "policy:google@auto~auto",
+            "region:TW",
+            "region:JP",
+            "region:SG",
+            "region:US",
+            "region:other"
+          ],
+          "pick": "policy:google@auto~auto",
+          "card": false,
+          "origin": "proxy"
+        },
+        {
           "tag": "policy:ai@auto~auto",
           "label": "♻️ 自动选择 · 智能选择",
           "kind": "smart",
@@ -2957,6 +3001,22 @@
           ],
           "card": false,
           "origin": "auto"
+        },
+        {
+          "tag": "policy:ai@proxy",
+          "label": "🚀 节点选择",
+          "kind": "select",
+          "members": [
+            "policy:ai@auto~auto",
+            "region:TW",
+            "region:JP",
+            "region:SG",
+            "region:US",
+            "region:other"
+          ],
+          "pick": "policy:ai@auto~auto",
+          "card": false,
+          "origin": "proxy"
         },
         {
           "tag": "policy:youtube@auto~fastest",

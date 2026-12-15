@@ -572,11 +572,12 @@ pub(super) fn build_group_tree_with_dns(input: &TreeInput<'_>, dns_groups: &[Str
         select_members,
     );
     select.pick = Some(select_pick);
-    out.push(select);
+    out.push(select.clone());
 
     // 3. Service groups.
     {
         let shared: HashMap<String, GroupSpec> = std::iter::once(&auto)
+            .chain(std::iter::once(&select))
             .chain(&base_specs)
             .map(|g| (g.tag.clone(), g.clone()))
             .collect();
@@ -672,7 +673,7 @@ struct PolicyContext<'a> {
     all_lines: &'a [String],
     /// Line → the code of the region it is in (those in 其他地区 too).
     line_region: &'a HashMap<String, String>,
-    /// ♻️ 自动选择 and the region / kind groups, by tag.
+    /// ♻️ 自动选择, 🚀 节点选择 and the region / kind groups, by tag.
     shared: &'a HashMap<String, GroupSpec>,
     extras: &'a [String],
 }
@@ -846,10 +847,11 @@ impl Layers {
     }
 
     /// A built-in service group: 拦截 / 直连 for a blockable one; else
-    /// 直连, 拦截, 节点选择, 自动选择, the regions and kinds; one that
-    /// refuses some regions has no 节点选择 or kind (they may lead there)
-    /// and its own copies of 自动选择 and of a region holding lines it
-    /// refuses (其他地区), over the rest ([`Layers::narrowed`]).
+    /// 直连, 拦截, 节点选择, 自动选择, the regions and kinds. One that
+    /// refuses some regions gets a policy-scoped 节点选择 over only what it
+    /// may use (never the shared one, which could lead to a refused
+    /// region), its own copies of 自动选择 and of a region holding lines it
+    /// refuses (其他地区), and no shared kind group ([`Layers::narrowed`]).
     fn policy_group(&mut self, p: &Policy, s: &ProxySettings, c: &PolicyContext<'_>) -> GroupSpec {
         let tag = p.tag();
         let label = p.label();
@@ -869,6 +871,10 @@ impl Layers {
         };
         let restricted = c.all_lines.iter().any(refused);
         let mut members = strings(&["DIRECT", "REJECT"]);
+        // What a restricted policy's own 节点选择 may offer: its narrowed
+        // automatic copy, allowed regions (or their narrowed copies), and
+        // extra outlets. No shared group can lead to a refused region.
+        let mut safe_select_members = Vec::new();
         // Each region member with the lines it goes over.
         let mut regions: Vec<(String, Vec<String>)> = Vec::new();
         if restricted {
@@ -880,12 +886,19 @@ impl Layers {
                 .collect();
             if let Some(auto) = c.shared.get(outbound_tags::AUTO) {
                 let use_ = use_of(s, &tag, outbound_tags::AUTO);
-                members.extend(self.narrowed(&tag, auto, &usable, use_, false));
+                if let Some(t) = self.narrowed(&tag, auto, &usable, use_, false) {
+                    safe_select_members.push(t.clone());
+                    members.push(t);
+                }
             }
             for g in c.region_groups {
                 let lines: Vec<String> =
                     g.members.iter().filter(|l| !refused(l)).cloned().collect();
+                if lines.is_empty() {
+                    continue;
+                }
                 if lines.len() == g.members.len() {
+                    safe_select_members.push(g.tag.clone());
                     members.push(g.tag.clone());
                     regions.push((g.tag.clone(), lines));
                     continue;
@@ -895,6 +908,7 @@ impl Layers {
                 };
                 let use_ = s.member_use(&tag, &g.tag).cloned();
                 if let Some(t) = self.narrowed(&tag, spec, &lines, use_, true) {
+                    safe_select_members.push(t.clone());
                     members.push(t.clone());
                     regions.push((t, lines));
                 }
@@ -910,6 +924,33 @@ impl Layers {
             );
         }
         members.extend(c.extras.iter().cloned());
+        if restricted {
+            safe_select_members.extend(c.extras.iter().cloned());
+        }
+        if restricted && !safe_select_members.is_empty() {
+            let select_tag = format!("{tag}{COPY_MARK}{}", outbound_tags::PROXY);
+            let shared_pick = c
+                .shared
+                .get(outbound_tags::PROXY)
+                .and_then(|g| g.pick.as_deref());
+            let pick = shared_pick
+                .and_then(|p| offered(&tag, &safe_select_members, p))
+                .or_else(|| safe_select_members.first().cloned())
+                .unwrap_or_default();
+            let mut select = GroupSpec::new(
+                &select_tag,
+                group_names::SELECT,
+                GroupKind::Select,
+                safe_select_members,
+            );
+            select.card = false;
+            select.origin = Some(outbound_tags::PROXY.to_owned());
+            select.pick = Some(pick);
+            self.children.push(select);
+            // Keep 节点选择 beside the other policy members, after 直连 /
+            // 拦截, as normal policies do.
+            members.insert(2, select_tag);
+        }
         // 分组默认 naming a region it has a group of its own for (and does
         // not refuse) is its preferred region.
         let in_members = |code: &str| {

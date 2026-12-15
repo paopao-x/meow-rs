@@ -399,6 +399,7 @@
             "policy:google@auto~auto",
             "DIRECT",
             "REJECT",
+            "policy:google@proxy",
             "policy:google@region:other~auto"
           ]
         },
@@ -409,6 +410,7 @@
             "policy:ai@auto~sticky",
             "DIRECT",
             "REJECT",
+            "policy:ai@proxy",
             "policy:ai@region:other~auto"
           ]
         },
@@ -656,6 +658,24 @@
           "url": "https://www.gstatic.com/generate_204"
         },
         {
+          "name": "policy:google@proxy",
+          "type": "select",
+          "proxies": [
+            "policy:google@auto~auto",
+            "policy:google@region:other~auto"
+          ]
+        },
+        {
+          "name": "policy:ai@auto~auto",
+          "type": "smart",
+          "proxies": [
+            "JP 01",
+            "US 01",
+            "🎥 奈飞 SG"
+          ],
+          "url": "https://www.gstatic.com/generate_204"
+        },
+        {
           "name": "policy:ai@region:other~auto",
           "type": "smart",
           "proxies": [
@@ -664,6 +684,14 @@
             "🎥 奈飞 SG"
           ],
           "url": "https://www.gstatic.com/generate_204"
+        },
+        {
+          "name": "policy:ai@proxy",
+          "type": "select",
+          "proxies": [
+            "policy:ai@auto~auto",
+            "policy:ai@region:other~auto"
+          ]
         },
         {
           "name": "policy:youtube@auto~fastest",
@@ -1158,6 +1186,7 @@
           "members": [
             "DIRECT",
             "REJECT",
+            "policy:google@proxy",
             "policy:google@auto~auto",
             "policy:google@region:other~auto"
           ],
@@ -1172,6 +1201,7 @@
           "members": [
             "DIRECT",
             "REJECT",
+            "policy:ai@proxy",
             "policy:ai@auto~sticky",
             "policy:ai@region:other~auto"
           ],
@@ -1489,6 +1519,30 @@
           "origin": "region:other"
         },
         {
+          "tag": "policy:google@proxy",
+          "label": "🚀 节点选择",
+          "kind": "select",
+          "members": [
+            "policy:google@auto~auto",
+            "policy:google@region:other~auto"
+          ],
+          "pick": "policy:google@auto~auto",
+          "card": false,
+          "origin": "proxy"
+        },
+        {
+          "tag": "policy:ai@auto~auto",
+          "label": "♻️ 自动选择 · 智能选择",
+          "kind": "smart",
+          "members": [
+            "JP 01",
+            "US 01",
+            "🎥 奈飞 SG"
+          ],
+          "card": false,
+          "origin": "auto"
+        },
+        {
           "tag": "policy:ai@region:other~auto",
           "label": "🌐 其他地区 · 智能选择",
           "kind": "smart",
@@ -1499,6 +1553,18 @@
           ],
           "card": false,
           "origin": "region:other"
+        },
+        {
+          "tag": "policy:ai@proxy",
+          "label": "🚀 节点选择",
+          "kind": "select",
+          "members": [
+            "policy:ai@auto~auto",
+            "policy:ai@region:other~auto"
+          ],
+          "pick": "policy:ai@auto~auto",
+          "card": false,
+          "origin": "proxy"
         },
         {
           "tag": "policy:youtube@auto~fastest",

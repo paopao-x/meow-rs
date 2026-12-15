@@ -72,7 +72,18 @@ impl GroupDefault {
                     })
                     .cloned()
             }
-            GroupDefaultKind::Select => Some(outbound_tags::PROXY.to_owned()),
+            // 🚀 节点选择 may be the group's own narrowed copy (AI / Google
+            // leave refused regions out).
+            GroupDefaultKind::Select => {
+                let tag = p.tag();
+                members
+                    .iter()
+                    .find(|m| {
+                        *m == outbound_tags::PROXY
+                            || copy_origin(&tag, m) == Some(outbound_tags::PROXY)
+                    })
+                    .cloned()
+            }
             GroupDefaultKind::Direct => Some("DIRECT".to_owned()),
             GroupDefaultKind::Block => Some("REJECT".to_owned()),
         };

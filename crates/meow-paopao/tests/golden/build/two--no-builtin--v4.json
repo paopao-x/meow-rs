@@ -779,6 +779,7 @@
             "policy:ai@region:US~sticky",
             "DIRECT",
             "REJECT",
+            "policy:ai@proxy",
             "policy:ai@auto~auto",
             "region:TW",
             "region:JP",
@@ -1301,6 +1302,18 @@
             "无名节点"
           ],
           "url": "https://www.gstatic.com/generate_204"
+        },
+        {
+          "name": "policy:ai@proxy",
+          "type": "select",
+          "proxies": [
+            "policy:ai@auto~auto",
+            "region:TW",
+            "region:JP",
+            "region:SG",
+            "region:US",
+            "region:other"
+          ]
         },
         {
           "name": "policy:ai@region:US~sticky",
@@ -2077,6 +2090,7 @@
           "members": [
             "DIRECT",
             "REJECT",
+            "policy:ai@proxy",
             "policy:ai@auto~auto",
             "region:TW",
             "region:JP",
@@ -2681,6 +2695,22 @@
           ],
           "card": false,
           "origin": "auto"
+        },
+        {
+          "tag": "policy:ai@proxy",
+          "label": "🚀 节点选择",
+          "kind": "select",
+          "members": [
+            "policy:ai@auto~auto",
+            "region:TW",
+            "region:JP",
+            "region:SG",
+            "region:US",
+            "region:other"
+          ],
+          "pick": "policy:ai@auto~auto",
+          "card": false,
+          "origin": "proxy"
         },
         {
           "tag": "policy:ai@region:US~sticky",

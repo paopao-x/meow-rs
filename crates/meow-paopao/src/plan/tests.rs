@@ -582,17 +582,19 @@ fn layers_lines_regions_auto_services() {
 fn ai_leaves_out_regions_it_does_not_serve() {
     let t = build_with(&ProxySettings::default());
     let ai = g(&t, "policy:ai");
-    // No 香港, and no 节点选择 or kind: they may lead there.
+    // No 香港, no shared 节点选择 and no kind: they may lead there.
     assert!(!ai.members.contains(&"region:HK".into()));
     assert!(!ai.members.contains(&"proxy".into()));
     assert!(!ai.members.contains(&"kind:relay".into()));
-    // Its own 自动选择 over the lines it serves, shown as 自动选择; 美国
-    // (its default, 固定出口 on there); 其他地区 (no refused line in it).
+    // It still has its own 节点选择 over only what it may use, then its own
+    // 自动选择, 美国 (its default, 固定出口 on there), and 其他地区 (no
+    // refused line in it).
     assert_eq!(
         ai.members,
         s(&[
             "DIRECT",
             "REJECT",
+            "policy:ai@proxy",
             "policy:ai@auto~auto",
             "policy:ai@region:US~sticky",
             OTHER_REGION_TAG
@@ -600,8 +602,29 @@ fn ai_leaves_out_regions_it_does_not_serve() {
     );
     assert_eq!(
         t.plain_members("policy:ai"),
-        s(&["DIRECT", "REJECT", "auto", "region:US", OTHER_REGION_TAG])
+        s(&[
+            "DIRECT",
+            "REJECT",
+            "proxy",
+            "auto",
+            "region:US",
+            OTHER_REGION_TAG
+        ])
     );
+    let own_select = g(&t, "policy:ai@proxy");
+    assert_eq!(own_select.label, "🚀 节点选择");
+    assert_eq!(own_select.kind, GroupKind::Select);
+    assert_eq!(
+        own_select.members,
+        s(&[
+            "policy:ai@auto~auto",
+            "region:US",
+            OTHER_REGION_TAG
+        ])
+    );
+    assert_eq!(own_select.pick.as_deref(), Some("policy:ai@auto~auto"));
+    assert_eq!(own_select.origin.as_deref(), Some("proxy"));
+    assert!(!own_select.card);
     let own = g(&t, "policy:ai@auto~auto");
     assert_eq!(own.kind, GroupKind::Smart);
     assert_eq!(own.members, s(&["US 1", "US 2", "JP 1", "X 1"]));
@@ -760,6 +783,7 @@ fn group_default_choices_regions_first() {
             "速度最快",
             "自动选择",
             "负载均衡",
+            "节点选择",
             "直连",
             "拦截"
         ])
