@@ -381,10 +381,6 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     ) {
         return Err("unmapped fake-ip destination".into());
     }
-    // `find-process-mode: always`: enrich before routing so app rules
-    // (PROCESS-NAME / PROCESS-PATH / UID) decide UDP flows exactly as they
-    // do TCP, instead of leaving the process lookup to lazy rule matching.
-    inner.enrich_process(&mut metadata).await;
     let selected = inner.resolve_udp_route(&mut metadata).await;
     let Some(dst_ip) = metadata.dst_ip else {
         return Err(format!(
@@ -412,6 +408,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
 
     // The flush watch was taken before routing, so a flush during DNS or
     // dial setup cannot leave a socket using the previous outbound binding.
+    inner.enrich_process(&mut metadata).await;
     let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::from(
         meow_tunnel::udp::dial_tracked_udp(inner, &metadata, target)
             .await

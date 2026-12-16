@@ -484,9 +484,6 @@ async fn run_session(
         ) {
             return Err("unmapped fake-ip destination".into());
         }
-        // Enrich before routing so process-based app rules decide UDP flows
-        // the same way they do TCP.
-        inner.enrich_process(&mut metadata).await;
         let selected = inner.resolve_udp_route(&mut metadata).await;
         let Some(dst_ip) = metadata.dst_ip else {
             return Err(format!(
@@ -513,6 +510,7 @@ async fn run_session(
             target.adapter.name()
         );
 
+        inner.enrich_process(&mut metadata).await;
         let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::from(
             meow_tunnel::udp::dial_tracked_udp(&inner, &metadata, target)
                 .await
