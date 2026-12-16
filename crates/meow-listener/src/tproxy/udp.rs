@@ -116,6 +116,9 @@ pub(super) mod flow {
         ) {
             return Err("unmapped fake-ip destination".into());
         }
+        // `find-process-mode: always`: enrich before routing so app rules
+        // (PROCESS-NAME / PROCESS-PATH / UID) decide UDP flows as they do TCP.
+        inner.enrich_process(&mut metadata).await;
         let selected = inner.resolve_udp_route(&mut metadata).await;
         let Some(dst_ip) = metadata.dst_ip else {
             return Err(format!(
@@ -146,7 +149,6 @@ pub(super) mod flow {
         );
 
         // The pre-routing flush watch also covers DNS and dial setup.
-        inner.enrich_process(&mut metadata).await;
         let conn: Arc<dyn meow_common::ProxyPacketConn> = Arc::from(
             meow_tunnel::udp::dial_tracked_udp(inner, &metadata, target)
                 .await

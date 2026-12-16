@@ -1477,4 +1477,33 @@ rules: ["MATCH,policy"]
         assert!(!conns[1].1.load(Ordering::SeqCst));
         assert_eq!(conns[1].0.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn udp_route_uses_enriched_process_path_before_other_direct_rules() {
+        let tunnel = configured_tunnel(
+            r#"
+rules:
+  - PROCESS-PATH,/Applications/WeChat.app,DIRECT
+  - IP-CIDR,1.2.3.4/32,DIRECT,no-resolve
+  - MATCH,REJECT
+"#,
+        )
+        .await;
+        let mut metadata = meow_common::Metadata {
+            network: Network::Udp,
+            src_ip: Some("172.19.0.1".parse().unwrap()),
+            src_port: 56069,
+            dst_ip: Some("1.2.3.4".parse().unwrap()),
+            dst_port: 443,
+            process_path: "/Applications/WeChat.app/Contents/MacOS/WeChat".into(),
+            ..Default::default()
+        };
+        let target = tunnel
+            .inner()
+            .resolve_udp_route(&mut metadata)
+            .await
+            .unwrap();
+        assert_eq!(target.rule_name, "PROCESS-PATH");
+        assert_eq!(target.adapter.name(), "DIRECT");
+    }
 }
