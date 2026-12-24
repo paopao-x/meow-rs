@@ -166,7 +166,7 @@ fn refresh_snapshot(balancer: Option<&Balancer>) -> Arc<RouteTable> {
     super::iface_dns::refresh(&table, changed);
     super::vpn_clients::refresh(&table, changed);
     if changed {
-        super::vpn_bypass::table_read(&table);
+        super::vpn_bypass::table_read(&before, &table);
     }
     table
 }

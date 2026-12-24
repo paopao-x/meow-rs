@@ -51,17 +51,28 @@ const NO_ANSWER_FOR: Duration = Duration::from_secs(10);
 struct Claims {
     /// Whose DNS said so; another one starts over.
     of: Option<VpnDns>,
+    /// The routes the answers were compared with: a name asked while the VPN
+    /// was still adding its routes is asked again.
+    routes: Option<std::sync::Arc<meow_common::route_table::RouteTable>>,
     names: Option<lru::LruCache<String, (bool, Instant)>>,
 }
 
 static CLAIMS: parking_lot::Mutex<Claims> = parking_lot::Mutex::new(Claims {
     of: None,
+    routes: None,
     names: None,
 });
 
 impl Claims {
+    fn current(&self, of: &VpnDns) -> bool {
+        self.of.as_ref() == Some(of)
+            && self.routes.as_ref().is_some_and(|had| {
+                std::sync::Arc::ptr_eq(had, &meow_common::route_table::route_table())
+            })
+    }
+
     fn get(&mut self, of: &VpnDns, name: &str) -> Option<bool> {
-        if self.of.as_ref() != Some(of) {
+        if !self.current(of) {
             return None;
         }
         let (own, until) = *self.names.as_mut()?.get(name)?;
@@ -69,8 +80,9 @@ impl Claims {
     }
 
     fn put(&mut self, of: &VpnDns, name: String, own: bool, ttl: Duration) {
-        if self.of.as_ref() != Some(of) {
+        if !self.current(of) {
             self.of = Some(of.clone());
+            self.routes = Some(meow_common::route_table::route_table());
             self.names = None;
         }
         self.names
@@ -401,6 +413,25 @@ mod tests {
         assert!(target_for("www.example.org").is_none());
         assert!(!unclaimed("www.example.org"));
         assert!(unclaimed("old.example"));
+        // The VPN's routes changed (it connected anew): asked again.
+        rt::publish_route_table(rt::RouteTable::build(
+            ["10.0.0.0/8", "172.20.0.0/16"].map(|net| RawRoute {
+                net: net.parse().unwrap(),
+                iface: "sslcon".into(),
+                index: 7,
+                gateway: None,
+                metric: 6,
+                table: Some(254),
+                scoped: false,
+            }),
+            |_| false,
+            |_| RouteIfaceKind::OtherVpn,
+        ));
+        assert!(unclaimed("www.example.org"));
+        CLAIMS
+            .lock()
+            .put(&all, "git.corp.example".into(), true, CLAIM_FOR);
+        assert!(target_for("git.corp.example").is_some());
         // Another DNS (reconnected elsewhere) starts over; one that names
         // its domains is asked for those only.
         rt::publish_iface_dns(vec![dns(&["10.9.0.1"], &[])]);

@@ -30,16 +30,95 @@ use parking_lot::RwLock;
 use tracing::{debug, info, warn};
 
 /// What learns from every new routing table while a TUN runs.
-type OnTable = Arc<dyn Fn(&RouteTable) + Send + Sync>;
+type OnTable = Arc<dyn Fn(&Arc<RouteTable>, &Arc<RouteTable>) + Send + Sync>;
 static ON_TABLE: RwLock<Option<(u64, OnTable)>> = RwLock::new(None);
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// The routing table was read anew.
-pub(super) fn table_read(table: &RouteTable) {
+/// The routing table was read anew and differs from `before`.
+pub(super) fn table_read(before: &Arc<RouteTable>, table: &Arc<RouteTable>) {
     let learner = ON_TABLE.read().as_ref().map(|(_, f)| Arc::clone(f));
     if let Some(learner) = learner {
-        learner(table);
+        learner(before, table);
     }
+}
+
+/// How another VPN's route takes `ip` to it: interface, its index, gateway.
+fn vpn_way(table: &RouteTable, ip: IpAddr) -> Option<(&str, u32, Option<IpAddr>)> {
+    let ip = ip.to_canonical();
+    // Longest prefix first.
+    let e = table.specific().find(|e| e.net.contains(&ip))?;
+    (e.kind == RouteIfaceKind::OtherVpn && !super::route::is_container_like(&e.iface))
+        .then_some((&*e.iface, e.index, e.gateway))
+}
+
+/// Whether another VPN came, went or connected anew between the two for `ip`.
+fn moved(before: &RouteTable, now: &RouteTable, ip: IpAddr) -> bool {
+    vpn_way(before, ip) != vpn_way(now, ip)
+}
+
+/// Another VPN disconnected or connected: a connection to an address whose
+/// way changed is dead on our far side (or went out the wrong one), which
+/// the program at the near side does not see — a browser goes on using it
+/// until a timeout. Closed here, it connects anew by the route there is now.
+/// Every other connection runs on.
+fn close_moved(
+    tunnel: &meow_tunnel::Tunnel,
+    runtime: Option<&tokio::runtime::Handle>,
+    before: &Arc<RouteTable>,
+    now: &Arc<RouteTable>,
+) {
+    let vpn = |t: &RouteTable| {
+        t.specific()
+            .filter(|e| {
+                e.kind == RouteIfaceKind::OtherVpn && !super::route::is_container_like(&e.iface)
+            })
+            .map(|e| (e.net, e.iface.to_string(), e.index, e.gateway))
+            .collect::<Vec<_>>()
+    };
+    if vpn(before) == vpn(now) {
+        return;
+    }
+    let resolver = tunnel.resolver();
+    let known = |c: &meow_tunnel::statistics::ConnectionInfo| {
+        c.metadata
+            .dst_ip
+            .filter(|ip| !resolver.in_fake_ip_range(*ip))
+    };
+    let closed = tunnel.statistics().close_connections_where(|c| {
+        c.rule != "VpnClient" && known(c).is_some_and(|ip| moved(before, now, ip))
+    });
+    if closed > 0 {
+        info!("another VPN's routes changed: {closed} connection(s) to its addresses closed");
+    }
+    // Known by name only: the name is looked up first.
+    let Some(runtime) = runtime else { return };
+    let mut names: Vec<_> = tunnel
+        .statistics()
+        .active_connections()
+        .iter()
+        .filter(|c| c.rule != "VpnClient" && known(c).is_none() && !c.metadata.host.is_empty())
+        .map(|c| c.metadata.host.clone())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    if names.is_empty() {
+        return;
+    }
+    let (tunnel, before, now) = (tunnel.clone(), Arc::clone(before), Arc::clone(now));
+    runtime.spawn(async move {
+        let resolver = tunnel.resolver();
+        for name in names {
+            let Some(ip) = resolver.resolve_classification_ip(&name).await else {
+                continue;
+            };
+            if moved(&before, &now, ip) {
+                let n = tunnel.statistics().close_connections_where(|c| {
+                    c.rule != "VpnClient" && c.metadata.dst_ip.is_none() && c.metadata.host == name
+                });
+                debug!("another VPN's routes changed: {n} connection(s) by name closed");
+            }
+        }
+    });
 }
 
 /// Held by the running TUN.
@@ -78,7 +157,9 @@ impl Bypass {
         let keep = Arc::new(keep);
         let at_once = Arc::clone(&keep);
         let tunnel = tunnel.clone();
-        let learner = move |table: &RouteTable| {
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let learner = move |before: &Arc<RouteTable>, table: &Arc<RouteTable>| {
+            close_moved(&tunnel, runtime.as_ref(), before, table);
             let resolver = tunnel.resolver();
             let found = vpn_gateway::learn(
                 foreign_host_routes(table),
@@ -372,6 +453,24 @@ mod tests {
                 _ => RouteIfaceKind::OtherVpn,
             },
         )
+    }
+
+    #[test]
+    fn only_what_the_other_vpn_took_or_gave_back_moved() {
+        let off = table(&[("0.0.0.0/0", "eth0", Some("192.168.1.1"))]);
+        let on = |gw| {
+            table(&[
+                ("0.0.0.0/0", "eth0", Some("192.168.1.1")),
+                ("10.7.8.9/32", "utun6", Some(gw)),
+            ])
+        };
+        let (first, again) = (on("10.255.0.5"), on("10.255.0.6"));
+        for (a, b) in [(&off, &first), (&first, &off), (&first, &again)] {
+            assert!(moved(a, b, ip("10.7.8.9")));
+            assert!(!moved(a, b, ip("10.7.8.10")));
+            assert!(!moved(a, b, ip("93.184.216.34")));
+        }
+        assert!(!moved(&first, &first, ip("10.7.8.9")));
     }
 
     /// AnyLink on Linux, connected while our TUN was up.

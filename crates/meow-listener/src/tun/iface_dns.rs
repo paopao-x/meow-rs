@@ -413,10 +413,19 @@ fn run_with_timeout(
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn slow_reader_due(changed: bool) -> bool {
     use std::time::Instant;
-    static LAST: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+    /// A VPN client sets its DNS after its routes, and that is no event.
+    const FOLLOW_UP: std::time::Duration = std::time::Duration::from_secs(10);
+    // When it last ran, and when the routes last changed.
+    static LAST: parking_lot::Mutex<(Option<Instant>, Option<Instant>)> =
+        parking_lot::Mutex::new((None, None));
     let mut last = LAST.lock();
-    if changed || last.is_none_or(|t| t.elapsed() >= SLOW_READER_EVERY) {
-        *last = Some(Instant::now());
+    if changed {
+        last.1 = Some(Instant::now());
+    }
+    if last.1.is_some_and(|t| t.elapsed() < FOLLOW_UP)
+        || last.0.is_none_or(|t| t.elapsed() >= SLOW_READER_EVERY)
+    {
+        last.0 = Some(Instant::now());
         true
     } else {
         false
