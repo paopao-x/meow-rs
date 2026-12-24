@@ -128,16 +128,36 @@ pub fn file_name_for(id: &str) -> String {
     out
 }
 
+/// Whose `path` is to be: its owner's as it is; new, or root's: that of
+/// the nearest directory above it which is not root's (the core's home is
+/// the desktop user's, who reads the input back to switch 虚拟网卡).
+#[cfg(unix)]
+fn owner_for(path: &Path) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let of = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.uid(), m.gid()));
+    first_user(of(path), path.ancestors().skip(1).map(of))
+}
+
+#[cfg(unix)]
+fn first_user(
+    file: Option<(u32, u32)>,
+    mut above: impl Iterator<Item = Option<(u32, u32)>>,
+) -> Option<(u32, u32)> {
+    match file {
+        Some((uid, _)) if uid != 0 => file,
+        _ => above
+            .find_map(|o| o.filter(|(uid, _)| *uid != 0))
+            .or(file),
+    }
+}
+
 /// Replaces `path` with `bytes`: written beside it, flushed, then renamed
 /// over it. `private`: readable by the owner alone (Unix).
 pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
-    // The macOS core may run as root while the editable profile belongs
-    // to the desktop user. An atomic save must not make it root-only.
+    // The macOS core may run as root in the desktop user's directory: a
+    // save must not make the file root-only, nor leave it so.
     #[cfg(unix)]
-    let owner = {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| (m.uid(), m.gid()))
-    };
+    let owner = owner_for(path);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -167,8 +187,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> 
         if let Some((uid, gid)) = owner {
             use std::os::unix::fs::MetadataExt;
             let meta = f.metadata()?;
-            if meta.uid() != uid || meta.gid() != gid {
-                std::os::unix::fs::chown(&tmp, Some(uid), Some(gid))?;
+            // Only root gives files away; by handle, never by a name that
+            // may be a link by now.
+            if meta.uid() == 0 && uid != 0 {
+                std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
             }
         }
         Ok(())
@@ -683,6 +705,23 @@ mod tests {
             store.subscription("a/b"),
             Path::new("/h/paopao/subscriptions/~612f62.json")
         );
+    }
+
+    /// The privileged core's first save in the desktop user's directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_root_makes_is_the_directory_owners() {
+        let user = Some((501, 20));
+        let root = Some((0, 0));
+        // New, or left root's by an earlier save: `paopao` is root's, the
+        // home above it is not.
+        assert_eq!(first_user(None, [root, user, root].into_iter()), user);
+        assert_eq!(first_user(root, [root, user].into_iter()), user);
+        assert_eq!(first_user(None, [None, user].into_iter()), user);
+        // Another user's file stays theirs; all of it root's stays root's.
+        assert_eq!(first_user(Some((502, 20)), [user].into_iter()), Some((502, 20)));
+        assert_eq!(first_user(root, [root].into_iter()), root);
+        assert_eq!(first_user(None, [root].into_iter()), None);
     }
 
     #[test]
