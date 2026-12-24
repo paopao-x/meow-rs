@@ -365,6 +365,7 @@ impl TunnelInner {
                 let local = SocketAddr::new(src_ip, metadata.src_port);
                 let info = meow_common::find_process_async(metadata.network, local).await;
                 if let Some(target) = self.vpn_client_target(info.as_ref(), src_ip) {
+                    meow_common::vpn_gateway::note_client_flow(&metadata.host, metadata.dst_ip);
                     return Some((target, None));
                 }
             }

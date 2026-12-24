@@ -152,6 +152,37 @@ impl RouteGuard {
         Ok(guard)
     }
 
+    /// Takes `ip` out of the routes while they are in: what is left of the
+    /// one that covers it goes in first, so nothing else ever leaves the
+    /// device meanwhile.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub(super) fn exclude(&mut self, ip: std::net::IpAddr) -> std::io::Result<()> {
+        let Some(at) = self.installed.iter().position(|r| r.contains(&ip)) else {
+            return Ok(());
+        };
+        let covering = self.installed[at].clone();
+        let net =
+            IpNet::new(covering.destination(), covering.prefix()).map_err(std::io::Error::other)?;
+        let Some(index) = covering.if_index() else {
+            return Ok(());
+        };
+        let mut added = Vec::new();
+        for rest in meow_common::route_table::subtract_nets(net, &[ip.into()]) {
+            let route = Route::new(rest.network(), rest.prefix_len()).with_if_index(index);
+            if let Err(e) = self.manager.add(&route) {
+                for route in &added {
+                    let _ = self.manager.delete(route);
+                }
+                return Err(e);
+            }
+            added.push(route);
+        }
+        self.manager.delete(&covering)?;
+        self.installed.remove(at);
+        self.installed.extend(added);
+        Ok(())
+    }
+
     /// Whether a route had to be installed as its halves.
     pub(super) fn conflict(&self) -> bool {
         self.conflict
@@ -283,9 +314,23 @@ pub fn interface_kind(name: &str) -> IfaceKind {
         {
             return IfaceKind::Physical;
         }
+        // A VPN names its tunnel as it likes (AnyLink: `sslcon`).
+        if by_name == IfaceKind::Unknown && is_tunnel(std::path::Path::new("/sys/class/net"), name)
+        {
+            return IfaceKind::Virtual;
+        }
     }
     #[cfg(not(target_os = "windows"))]
     by_name
+}
+
+/// A tun/tap device (only those have `tun_flags`) or in-kernel WireGuard.
+#[cfg(target_os = "linux")]
+fn is_tunnel(sys: &std::path::Path, name: &str) -> bool {
+    let dir = sys.join(name);
+    dir.join("tun_flags").exists()
+        || std::fs::read_to_string(dir.join("uevent"))
+            .is_ok_and(|s| s.lines().any(|l| l == "DEVTYPE=wireguard"))
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1420,6 +1465,25 @@ wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
             candidate("0.0.0.0/0", "tailscale0", false, 0),
         ];
         assert_eq!(pick(only_vpn).as_deref(), Some("utun3"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tunnel_is_known_by_its_device_not_its_name() {
+        let sys = std::env::temp_dir().join(format!("meow-net-{}", std::process::id()));
+        for (name, file, text) in [
+            ("sslcon", "tun_flags", "0x1001\n"),
+            ("office", "uevent", "DEVTYPE=wireguard\nINTERFACE=office\n"),
+            ("dummy0", "uevent", "INTERFACE=dummy0\n"),
+        ] {
+            std::fs::create_dir_all(sys.as_path().join(name)).unwrap();
+            std::fs::write(sys.as_path().join(name).join(file), text).unwrap();
+        }
+        assert!(super::is_tunnel(sys.as_path(), "sslcon"));
+        assert!(super::is_tunnel(sys.as_path(), "office"));
+        assert!(!super::is_tunnel(sys.as_path(), "dummy0"));
+        assert!(!super::is_tunnel(sys.as_path(), "gone"));
+        let _ = std::fs::remove_dir_all(&sys);
     }
 
     #[test]

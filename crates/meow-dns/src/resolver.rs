@@ -1438,6 +1438,7 @@ impl Resolver {
         if self.direct_system.is_none() {
             return self.resolve_ips(host).await;
         }
+        crate::vpn_dns::claim(host).await;
         if let Some(target) = crate::vpn_dns::target_for(host) {
             return Ok(crate::vpn_dns::resolve(host, self.ipv6, &target)
                 .await?
@@ -1476,6 +1477,7 @@ impl Resolver {
     pub async fn resolve_ips(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         // PaoPao: another VPN's name is asked at that VPN's DNS, ahead of
         // hosts and every nameserver setting.
+        crate::vpn_dns::claim(host).await;
         if let Some(target) = crate::vpn_dns::target_for(host) {
             return Ok(crate::vpn_dns::resolve(host, self.ipv6, &target)
                 .await?
@@ -1772,6 +1774,7 @@ impl Resolver {
     }
 
     pub(crate) async fn lookup_ipv4_result(&self, host: &str) -> AddressLookupResult {
+        crate::vpn_dns::claim(host).await;
         if let Some(target) = crate::vpn_dns::target_for(host) {
             return vpn_family_result(host, RecordType::A, &target).await;
         }
@@ -1854,6 +1857,7 @@ impl Resolver {
     }
 
     pub(crate) async fn lookup_ipv6_result(&self, host: &str) -> AddressLookupResult {
+        crate::vpn_dns::claim(host).await;
         if let Some(target) = crate::vpn_dns::target_for(host) {
             return vpn_family_result(host, RecordType::AAAA, &target).await;
         }

@@ -544,7 +544,8 @@ pub fn parse_tun_config(
     if !global
         && (r.default_via.is_some()
             || !route_exclude_address.is_empty()
-            || r.follow_system_routes.is_some()
+            // Used without the adapter too (`global_route_binding_policy`).
+            || (r.enable && r.follow_system_routes.is_some())
             || !vpn_domains.is_empty()
             || !vpn_client_apps.is_empty()
             || !vpn_gateway_domains.is_empty())

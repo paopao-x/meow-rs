@@ -51,6 +51,14 @@ impl Failure {
     }
 }
 
+/// Where the running core's API answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreApi {
+    /// `127.0.0.1:9090`.
+    pub controller: String,
+    pub secret: String,
+}
+
 /// Runs the core.
 pub trait Core: Send {
     /// The core started on `run`, a running one ended first.
@@ -69,6 +77,20 @@ pub trait Core: Send {
     /// files never land in the user core's). None: wherever a client says.
     fn place(&self, tun: bool) -> Option<Run> {
         let _ = tun;
+        None
+    }
+
+    /// 虚拟网卡 on or off in the running core, its process and connections
+    /// kept: `input` (the build input saying so) handed to its API. None
+    /// when this core cannot take it (nothing was changed; a start does);
+    /// refused: it runs as before, `was` kept as its input again.
+    fn switch_tun(
+        &mut self,
+        _on: bool,
+        _api: &CoreApi,
+        _input: &[u8],
+        _was: &[u8],
+    ) -> Option<Result<(), Failure>> {
         None
     }
 }
@@ -490,6 +512,7 @@ impl Manager {
             self.saved.system_proxy = on;
             self.proxy_taken = false;
         }
+        let run = if reuse { self.placed(run) } else { run };
         self.saved.run = Some(run.clone());
         // A tray-only cold start/restart must reread the editable DNS
         // policy too. A config just supplied by the panel is already built
@@ -524,6 +547,41 @@ impl Manager {
         self.follow_proxy();
         self.save();
         Ok(self.status())
+    }
+
+    /// `run` where the core belongs now: the helper was installed or
+    /// removed since. The config and the input go along; `run` itself when
+    /// they cannot.
+    fn placed(&self, run: Run) -> Run {
+        let tun = Self::tun_in(&Self::read_keys(&run.config));
+        let Some(place) = self.core.place(tun).filter(|p| p.dir != run.dir) else {
+            return run;
+        };
+        // A run the client itself placed (paths of its own) stays there.
+        if ![true, false].into_iter().any(|t| {
+            self.core
+                .place(t)
+                .is_some_and(|p| p.dir == run.dir)
+        }) && run.dir.parent() != place.dir.parent()
+        {
+            return run;
+        }
+        let moved = std::fs::create_dir_all(place.store()).and_then(|()| {
+            let input = run.store().join("input.json");
+            if input.exists() {
+                std::fs::copy(&input, place.store().join("input.json"))?;
+            }
+            let bytes = std::fs::read(&run.config)?;
+            let _ = std::fs::remove_file(&place.config);
+            write_private(&place.config, &bytes)
+        });
+        match moved {
+            Ok(()) => place,
+            Err(e) => {
+                tracing::warn!("manager: the core stays at {}: {e}", run.dir.display());
+                run
+            }
+        }
     }
 
     /// The core started on `config` (the app's build), written where the
@@ -610,6 +668,55 @@ impl Manager {
         }
     }
 
+    /// 虚拟网卡 switched in the running core, from the app's `input` (else
+    /// the one the core keeps). False: only a start does it.
+    pub fn switch_live(&mut self, on: bool, input: Option<Value>) -> Result<bool, Refusal> {
+        let Some(run) = self.saved.run.clone() else {
+            return Ok(false);
+        };
+        if !self.core.running() || self.core.place(on).is_some_and(|p| p.dir != run.dir) {
+            return Ok(false);
+        }
+        if on && !(self.can_tun)() {
+            return Err(Refusal::NeedsAuthorization);
+        }
+        let config = self.config();
+        let text = |k: &str| config.get(k).and_then(Value::as_str).map(str::to_owned);
+        let (Some(controller), secret) = (text("external-controller"), text("secret")) else {
+            return Ok(false);
+        };
+        let Ok(was) = std::fs::read(run.store().join("input.json")) else {
+            return Ok(false);
+        };
+        let mut next = match input {
+            Some(v) => v,
+            None => match serde_json::from_slice::<Value>(&was) {
+                Ok(v) => v,
+                Err(_) => return Ok(false),
+            },
+        };
+        let Some(settings) = next.get_mut("settings").and_then(Value::as_object_mut) else {
+            return Ok(false);
+        };
+        settings.insert("tun".into(), on.into());
+        let api = CoreApi {
+            controller,
+            secret: secret.unwrap_or_default(),
+        };
+        match self
+            .core
+            .switch_tun(on, &api, next.to_string().as_bytes(), &was)
+        {
+            None => Ok(false),
+            Some(Ok(())) => {
+                self.follow_proxy();
+                self.save();
+                Ok(true)
+            }
+            Some(Err(f)) => Err(Refusal::Failed(f)),
+        }
+    }
+
     /// 虚拟网卡: the config rebuilt with it (or without) and run where the
     /// core may have it ([`Core::place`]; the input goes along). Not taken:
     /// the old config back and running.
@@ -624,6 +731,9 @@ impl Manager {
         let Some(run) = self.saved.run.clone() else {
             return Err(Refusal::NoRun);
         };
+        if self.switch_live(on, None)? {
+            return Ok(());
+        }
         let mut keep = Map::new();
         for k in ["external-controller", "secret", "mixed-port"] {
             if let Some(v) = config.get(k) {
@@ -828,6 +938,8 @@ pub(crate) mod tests {
         pub root: PathBuf,
         /// What [`Core::same_build`] says.
         pub same: Arc<Mutex<Option<bool>>>,
+        /// What [`Core::switch_tun`] says; Some: one place for both.
+        pub live: Arc<Mutex<Option<Result<(), String>>>>,
         /// Watcher polls even when only TUN owns network state.
         pub running_checks: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -854,11 +966,27 @@ pub(crate) mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             *self.up.lock().unwrap()
         }
+        fn switch_tun(
+            &mut self,
+            on: bool,
+            api: &CoreApi,
+            input: &[u8],
+            _was: &[u8],
+        ) -> Option<Result<(), Failure>> {
+            let said = self.live.lock().unwrap().clone()?;
+            self.log.push(format!(
+                "switch {on} {} {}",
+                api.controller,
+                String::from_utf8_lossy(input)
+            ));
+            Some(said.map_err(Failure::new))
+        }
         fn same_build(&mut self) -> Option<bool> {
             *self.same.lock().unwrap()
         }
         fn place(&self, tun: bool) -> Option<Run> {
-            let dir = self.root.join(if tun { "core-service" } else { "meow" });
+            let service = tun && self.live.lock().unwrap().is_none();
+            let dir = self.root.join(if service { "core-service" } else { "meow" });
             Some(Run {
                 config: dir.join("config.json"),
                 dir,
@@ -951,6 +1079,7 @@ pub(crate) mod tests {
         pub up: Arc<Mutex<bool>>,
         pub refuse: Arc<Mutex<Option<String>>>,
         pub same: Arc<Mutex<Option<bool>>>,
+        pub live: Arc<Mutex<Option<Result<(), String>>>>,
         pub can_tun: Arc<Mutex<bool>>,
         pub login: Arc<Mutex<bool>>,
         pub login_refuse: Arc<Mutex<Option<String>>>,
@@ -968,6 +1097,7 @@ pub(crate) mod tests {
                 up: Arc::default(),
                 refuse: Arc::default(),
                 same: Arc::default(),
+                live: Arc::default(),
                 can_tun: Arc::new(Mutex::new(true)),
                 login: Arc::default(),
                 login_refuse: Arc::default(),
@@ -986,6 +1116,7 @@ pub(crate) mod tests {
                         refuse: Arc::clone(&self.refuse),
                         root: self.dir.path().to_owned(),
                         same: Arc::clone(&self.same),
+                        live: Arc::clone(&self.live),
                         running_checks: Arc::clone(&self.running_checks),
                     }),
                     builder: Box::new(FakeBuilder {
@@ -1314,6 +1445,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_virtual_adapter_is_switched_in_the_running_core() {
+        let rig = Rig::new();
+        *rig.live.lock().unwrap() = Some(Ok(()));
+        let mut m = rig.manager();
+        let run = rig.run();
+        std::fs::create_dir_all(run.store()).unwrap();
+        std::fs::write(
+            run.store().join("input.json"),
+            r#"{"settings":{"tun":false}}"#,
+        )
+        .unwrap();
+        m.start(Some(run.clone()), Some(false)).unwrap();
+        rig.core.take();
+        let tun = |on| Patch {
+            tun: Some(on),
+            ..Patch::default()
+        };
+        m.set(tun(true)).unwrap();
+        // No start, nothing built here: the core does it.
+        assert_eq!(
+            rig.core.take(),
+            [r#"switch true 127.0.0.1:9090 {"settings":{"tun":true}}"#]
+        );
+        assert!(rig.build.take().is_empty());
+        assert_eq!(m.saved().run.as_ref(), Some(&run));
+        // Refused: said, the core left running, no start behind it.
+        *rig.live.lock().unwrap() = Some(Err("tun: denied".into()));
+        assert_eq!(
+            m.set(tun(true)),
+            Err(Refusal::Failed(Failure::new("tun: denied")))
+        );
+        assert_eq!(rig.core.take().len(), 1);
+        assert_eq!(m.status()["running"], true);
+        // The app's input goes along; without the privilege it is asked for.
+        *rig.live.lock().unwrap() = Some(Ok(()));
+        assert_eq!(
+            m.switch_live(false, Some(json!({"settings": {"a": 1}}))),
+            Ok(true)
+        );
+        assert!(rig.core.take()[0].ends_with(r#"{"settings":{"a":1,"tun":false}}"#));
+        *rig.can_tun.lock().unwrap() = false;
+        assert_eq!(m.switch_live(true, None), Err(Refusal::NeedsAuthorization));
+        // Not running: a start's.
+        m.stop();
+        assert_eq!(m.switch_live(true, None), Ok(false));
+    }
+
+    #[test]
     fn a_config_is_placed_by_its_virtual_adapter() {
         let rig = Rig::new();
         let mut m = rig.manager();
@@ -1397,7 +1576,11 @@ pub(crate) mod tests {
         assert!(saved.run.is_some());
         assert_eq!(
             rig.build.take(),
-            [r#"apply {"launch_at_login":false,"system_proxy":false} build=false"#]
+            // Key order depends on serde_json's features in this build.
+            [format!(
+                "apply {} build=false",
+                json!({"system_proxy": false, "launch_at_login": false})
+            )]
         );
         // Nothing comes up at the next login.
         rig.manager().boot();

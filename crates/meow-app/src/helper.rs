@@ -15,6 +15,8 @@
 //!   `signed`: this helper carries a developer team's signature, so the
 //!   app's core is taken by its signature — unsigned, only a core that is
 //!   byte for byte the helper's own);
+//! - `{"op":"capture","on":true}`: the running core took 虚拟网卡 on (or
+//!   off) without a start: the system DNS goes along as it does at a start;
 //! - `{"op":"relocate"}` (macOS): restarts `locationd`, so the system asks
 //!   for its location again (virtual location takes effect at once);
 //! - `{"op":"wifi"}` (macOS): the current Wi-Fi network name, read as root
@@ -115,8 +117,9 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// What this helper understands: 2 = `start` takes the app's `core`.
-pub const VERSION: u32 = 2;
+/// What this helper understands: 2 = `start` takes the app's `core`;
+/// 3 = `capture`.
+pub const VERSION: u32 = 3;
 
 /// Where the helper keeps the app's core it checked (root's, not the
 /// user's to change between the check and the start).
@@ -156,6 +159,11 @@ fn trusted_core(path: &str) -> Result<std::path::PathBuf, String> {
     let dir = trusted_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let copy = dir.join(CORE_NAME);
+    // This helper checked that very copy already, and the app's is still
+    // the same: nothing to copy or to check again.
+    if CHECKED.load(std::sync::atomic::Ordering::Relaxed) && same_file(src, &copy) {
+        return Ok(copy);
+    }
     let tmp = dir.join("meow.check");
     let _ = std::fs::remove_file(&tmp);
     {
@@ -188,6 +196,7 @@ fn trusted_core(path: &str) -> Result<std::path::PathBuf, String> {
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &copy).map_err(|e| e.to_string())?;
+    CHECKED.store(true, std::sync::atomic::Ordering::Relaxed);
     // The signed wintun.dll shipped beside the app's core goes beside this
     // copy too (only the one built in: the folder is root's).
     #[cfg(all(windows, feature = "listener-tun"))]
@@ -195,6 +204,46 @@ fn trusted_core(path: &str) -> Result<std::path::PathBuf, String> {
         .parent()
         .map(|app| meow_listener::tun::copy_bundled_wintun(app, &dir));
     Ok(copy)
+}
+
+/// The copy in [`trusted_dir`] passed [`trusted_core`]'s check in this run
+/// of the helper.
+static CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Both files hold the same bytes.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let open = |p: &Path| std::fs::File::open(p).ok();
+    let (Some(a), Some(b)) = (open(a), open(b)) else {
+        return false;
+    };
+    let len = |f: &std::fs::File| f.metadata().ok().filter(|m| m.is_file()).map(|m| m.len());
+    let Some(n) = len(&a).filter(|_| len(&a) == len(&b)) else {
+        return false;
+    };
+    let (mut a, mut b) = (a.take(n), b.take(n));
+    let (mut x, mut y) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    let mut left = n;
+    while left > 0 {
+        let k = usize::try_from(left).unwrap_or(usize::MAX).min(x.len());
+        if a.read_exact(&mut x[..k]).is_err()
+            || b.read_exact(&mut y[..k]).is_err()
+            || x[..k] != y[..k]
+        {
+            return false;
+        }
+        left -= k as u64;
+    }
+    true
+}
+
+/// How long a started core is watched for refusing its config.
+const STARTS_WITHIN: Duration = Duration::from_millis(600);
+
+/// The API address in the config at `path`.
+fn controller_in(path: &Path) -> Option<std::net::SocketAddr> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
+    v.get("external-controller")?.as_str()?.parse().ok()
 }
 
 /// Whether this helper is signed by a developer team (looked up once).
@@ -420,6 +469,21 @@ impl Core {
         self.child.is_none()
     }
 
+    /// 虚拟网卡 on or off in the running core.
+    fn capture(&mut self, on: bool) -> Value {
+        if !self.running() {
+            return json!({"ok": false, "error": "no core is running"});
+        }
+        if !cfg!(windows) {
+            if on {
+                system_dns::apply();
+            } else {
+                system_dns::restore_leftover();
+            }
+        }
+        json!({"ok": true})
+    }
+
     fn start(&mut self, config: &str, dir: &str, core: Option<&str>) -> Value {
         if !Path::new(config).is_absolute() || !Path::new(dir).is_absolute() {
             return json!({"ok": false, "error": "config and dir must be absolute paths"});
@@ -445,6 +509,9 @@ impl Core {
         let err = log.try_clone().ok();
         let mut cmd = Command::new(&exe);
         cmd.args(["-f", config, "-d", dir])
+            // This service has the rights: the adapter can be there before
+            // the switch is.
+            .env(meow_common::route_table::TUN_STANDBY_ENV, "1")
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(err.map_or_else(Stdio::null, Stdio::from));
@@ -467,9 +534,23 @@ impl Core {
             },
             Err(e) => return json!({"ok": false, "error": e.to_string()}),
         };
-        // A config the core refuses ends it at once: say why.
-        std::thread::sleep(Duration::from_millis(600));
-        if let Ok(Some(status)) = child.try_wait() {
+        // A config the core refuses ends it at once: say why. Its API
+        // answering says it took it.
+        let api = controller_in(Path::new(config));
+        let deadline = std::time::Instant::now() + STARTS_WITHIN;
+        let ended = loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                break Some(status);
+            }
+            let up = api.is_some_and(|a| {
+                std::net::TcpStream::connect_timeout(&a, Duration::from_millis(20)).is_ok()
+            });
+            if up || std::time::Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if let Some(status) = ended {
             let mut tail = String::new();
             let _ = std::fs::File::open(&log_path).and_then(|mut f| f.read_to_string(&mut tail));
             let tail = strip_ansi(&tail);
@@ -539,6 +620,7 @@ fn answer(core: &mut Core, line: &str) -> Value {
             "version": VERSION,
             "signed": signed(),
         }),
+        "capture" => core.capture(req["on"] == true),
         "relocate" => relocate(),
         "wifi" => wifi(),
         other => json!({"ok": false, "error": format!("unknown op '{other}'")}),
@@ -820,5 +902,33 @@ BLUETOOTH
             std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
             0o666
         );
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    #[test]
+    fn capture_needs_a_running_core() {
+        let mut core = Core { child: None };
+        let r = answer(&mut core, r#"{"op":"capture","on":true}"#);
+        assert_eq!(r["ok"], false);
+    }
+
+    #[test]
+    fn the_same_file_is_told_by_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let mut bytes = vec![7u8; (1 << 16) + 3];
+        std::fs::write(&a, &bytes).unwrap();
+        std::fs::write(&b, &bytes).unwrap();
+        assert!(same_file(&a, &b));
+        *bytes.last_mut().unwrap() = 8;
+        std::fs::write(&b, &bytes).unwrap();
+        assert!(!same_file(&a, &b));
+        std::fs::write(&b, &bytes[1..]).unwrap();
+        assert!(!same_file(&a, &b));
+        assert!(!same_file(&a, &dir.path().join("none")));
     }
 }

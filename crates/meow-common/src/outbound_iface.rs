@@ -534,9 +534,21 @@ pub fn interface_exists(name: &str) -> Option<u32> {
 }
 
 /// PaoPao: whether the binding in effect follows the system route snapshot
-/// (`tun.follow-system-routes`). `false` when nothing is bound.
+/// (`tun.follow-system-routes`). With nothing bound (no TUN) the system
+/// routes every socket itself; whether another VPN's names and prefixes are
+/// left alone then is [`set_unbound_follows_routes`]'s.
 pub fn follows_system_routes() -> bool {
-    OWNERS.read().last().is_some_and(|o| o.follow)
+    OWNERS.read().last().map_or_else(
+        || UNBOUND_FOLLOWS.load(std::sync::atomic::Ordering::Relaxed),
+        |o| o.follow,
+    )
+}
+
+static UNBOUND_FOLLOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// PaoPao: the same choice for a core that only serves the proxy port.
+pub fn set_unbound_follows_routes(on: bool) {
+    UNBOUND_FOLLOWS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// PaoPao: the interface a socket talking to `dest` binds to — name and OS

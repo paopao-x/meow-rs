@@ -50,6 +50,20 @@ pub fn dns(
     d
 }
 
+/// The virtual adapter's IPv6 address.
+const TUN_INET6: &str = "fdfe:dcba:9876::1/126";
+
+/// The part of [`tun`] that decides what adapter is made.
+pub fn tun_adapter(ipv6: bool) -> serde_json::Map<String, Value> {
+    let mut t = serde_json::Map::new();
+    t.insert("enable".into(), true.into());
+    t.insert("auto-route".into(), "global".into());
+    if ipv6 {
+        t.insert("inet6-address".into(), json!([TUN_INET6]));
+    }
+    t
+}
+
 /// The virtual adapter (desktop): every program's traffic into the device,
 /// DNS answered inside. IPv6 into it too while the network reaches IPv6;
 /// direct traffic leaves by `outbound_interface` when the user chose one,
@@ -68,12 +82,7 @@ pub fn tun(
     outbound: Option<&OutboundOptions>,
     known_vpn_clients: &[String],
 ) -> Value {
-    let mut t = serde_json::Map::new();
-    t.insert("enable".into(), true.into());
-    t.insert("auto-route".into(), "global".into());
-    if ipv6 {
-        t.insert("inet6-address".into(), json!(["fdfe:dcba:9876::1/126"]));
-    }
+    let mut t = tun_adapter(ipv6);
     t.insert("auto-detect-interface".into(), true.into());
     match outbound.map(|o| o.interfaces.as_slice()) {
         Some([one]) => {

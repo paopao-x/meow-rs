@@ -174,6 +174,9 @@ impl PreinstalledBinding {
 /// interleave with a sibling mutation's).
 #[cfg(feature = "listener-tun")]
 pub fn preinstall_global_route_binding(raw: &RawConfig) -> PreinstalledBinding {
+    meow_common::outbound_iface::set_unbound_follows_routes(
+        meow_config::global_route_binding_policy(raw.tun.as_ref()).1,
+    );
     let Some(iface) = meow_config::global_route_outbound_interface(raw.tun.as_ref()) else {
         return PreinstalledBinding::default();
     };

@@ -64,9 +64,15 @@ pub use shadowsocks::{ShadowsocksListener, SsObfsMode};
 pub use sniffer::SnifferRuntime;
 #[cfg(feature = "listener-tproxy")]
 pub use tproxy::TProxyListener;
+#[cfg(all(
+    feature = "listener-tun",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+pub use tun::prepare as prepare_tun;
 #[cfg(feature = "listener-tun")]
 pub use tun::{
-    OutboundBinding, OutboundPolicy, TunListener, TunListenerConfig, TunReady, TunRouteScope,
+    close_standby as close_tun_standby, OutboundBinding, OutboundPolicy, TunListener,
+    TunListenerConfig, TunReady, TunRouteScope,
 };
 
 #[cfg(all(

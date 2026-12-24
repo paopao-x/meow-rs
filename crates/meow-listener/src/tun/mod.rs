@@ -57,6 +57,7 @@
 //! binary is written out. The process must run elevated. On Linux/macOS
 //! creating the device requires root (CAP_NET_ADMIN).
 
+mod adapter;
 mod device;
 mod dns;
 #[cfg(target_os = "linux")]
@@ -68,7 +69,13 @@ mod outbound_binding;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod route;
 mod syn_gate;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod vpn_bypass;
 mod vpn_clients;
+
+pub use adapter::close_standby;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub use adapter::prepare;
 
 /// Keep read-only NIC DNS discovery alive even when only the proxy port is
 /// enabled. TUN's monitor uses the same reader/cache and published snapshot.
@@ -80,6 +87,10 @@ pub struct SystemDnsMonitor {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl SystemDnsMonitor {
+    /// How long a start waits for the first read (Linux and macOS: a few
+    /// milliseconds).
+    const FIRST_READ: std::time::Duration = std::time::Duration::from_millis(500);
+
     pub fn start() -> io::Result<Self> {
         let (stop, rx) = std::sync::mpsc::channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -96,6 +107,8 @@ impl SystemDnsMonitor {
                         );
                         meow_common::route_table::publish_route_table(table);
                         let table = meow_common::route_table::route_table();
+                        #[cfg(target_os = "linux")]
+                        vpn_bypass::pins::settle(&table);
                         iface_dns::refresh(&table, !std::sync::Arc::ptr_eq(&before, &table));
                     }
                 };
@@ -108,7 +121,10 @@ impl SystemDnsMonitor {
                     refresh();
                 }
             })?;
-        let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));
+        // A first Windows read spawns a process and can take seconds. The
+        // start does not wait for it: lookups fall back until it is
+        // published, and the thread publishes it whenever it is done.
+        let _ = ready_rx.recv_timeout(Self::FIRST_READ);
         Ok(Self {
             stop,
             thread: Some(thread),
@@ -419,9 +435,9 @@ impl Drop for ReadyNotifier {
 /// Wraps [`tun_rs::AsyncDevice`] together with its [`RouteGuard`] in a
 /// single `Arc` so they share one reference-counted lifetime. Field
 /// declaration order guarantees `route_guard` is dropped (routes deleted)
-/// **before** `device` (adapter destroyed) when the last `Arc` clone goes
-/// away — ensuring route deletion always succeeds because the adapter is
-/// still alive.
+/// **before** `adapter` is given up (kept for the next listener, or
+/// destroyed) when the last `Arc` clone goes away — ensuring route deletion
+/// always succeeds because the adapter is still alive.
 struct TunDevice {
     /// DNS routes/monitor share the last device owner's lifetime. They go
     /// before the binding and device, so teardown cannot leave a live
@@ -429,10 +445,14 @@ struct TunDevice {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[allow(dead_code)]
     dns_routes: Option<dns_routes::DnsRoutes>,
+    /// Before the routes it changes.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[allow(dead_code)]
+    vpn_bypass: Option<vpn_bypass::Bypass>,
     /// Held only for its `Drop` side effect — routes are deleted when
     /// this field is dropped, before `device` is destroyed.
     #[allow(dead_code)]
-    route_guard: Option<RouteGuard>,
+    route_guard: Option<Arc<parking_lot::Mutex<RouteGuard>>>,
     /// Held only for its `Drop` side effect — gives up this listener's
     /// ownership of the process-global outbound-interface binding for
     /// global route scope (after `route_guard` has removed the routes it
@@ -440,17 +460,15 @@ struct TunDevice {
     /// it; otherwise the binding is cleared.
     #[allow(dead_code)]
     iface_guard: Option<OutboundBinding>,
-    pub(super) device: tun_rs::AsyncDevice,
-    /// PaoPao: marks the device as ours in the route snapshot. Declared
-    /// last: the name is forgotten only after the routes and the device
-    /// are gone, so our own split routes are never taken for another VPN's.
-    #[allow(dead_code)]
-    own_tun: meow_common::route_table::OwnTunGuard,
+    /// Kept for the next listener when this one is stopped. It carries the
+    /// mark that the device is ours, so its name is forgotten only after the
+    /// routes are gone: they are never taken for another VPN's.
+    adapter: adapter::Held<adapter::Adapter>,
     /// PaoPao: keeps the hand-entered VPN entries installed.
     #[allow(dead_code)]
     vpn_manual: meow_common::route_table::VpnManualGuard,
     /// Must be last: invalidate system fake-IP answers only after this
-    /// generation's routes, interface binding and adapter are gone.
+    /// generation's routes and interface binding are gone.
     #[allow(dead_code)]
     dns_cache: meow_common::dns_cache::FlushOnDrop,
 }
@@ -555,183 +573,54 @@ impl TunListener {
             .await
             .map_err(io::Error::other)??;
 
-        // Windows: sidecar wintun.dll next to the exe / in cwd, else extract
-        // the official DLL embedded in this binary. Fail before the retry
-        // loop so a missing library is not a generic device-create error.
-        #[cfg(target_os = "windows")]
-        let wintun_file = {
-            let path = wintun::resolve_wintun_dll()?;
-            info!("using Wintun library {}", path.display());
-            path.to_string_lossy().into_owned()
-        };
-
-        // Try up to 5 device names and IPs in case the previous instance
-        // left a stale adapter that hasn't been cleaned up yet (common on
-        // Windows after an unclean shutdown).  After the first retry fails,
-        // we also rotate the TUN IP to work around address conflicts.
-        //
-        // Each attempt runs on a blocking thread; the outer caller's
-        // TUN_STARTUP_TIMEOUT guards the overall time spent here.
-        const MAX_TUN_RETRIES: u32 = 5;
-        const TUN_CREATE_RETRY_DELAY: Duration = Duration::from_millis(500);
-        let base_addr = cfg.inet4_address.addr();
-        let prefix = cfg.inet4_address.prefix_len();
-        let mut device: Option<tun_rs::AsyncDevice> = None;
-        let mut dev_name = String::new();
-        let mut used_addr = base_addr;
-        let mut last_err: Option<String>;
-
-        #[cfg(unix)]
-        if let Some(fd) = cfg.file_descriptor {
-            // SAFETY: the platform VPN hands this fd over for our exclusive
-            // use for as long as the listener runs.
-            let d = unsafe { tun_rs::AsyncDevice::from_fd(fd) }?;
+        // The platform VPN's own device, else ours: the one kept from the
+        // last run when there is one ([`adapter`]).
+        let device = match cfg.file_descriptor {
+            #[cfg(unix)]
+            Some(fd) => {
+                // SAFETY: the platform VPN hands this fd over for our
+                // exclusive use for as long as the listener runs.
+                let d = unsafe { tun_rs::AsyncDevice::from_fd(fd) }?;
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                let name = d.name().unwrap_or_else(|_| "vpn".to_string());
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let name = "vpn".to_string();
+                info!(
+                    "TUN listener '{}' using the platform's device (fd {fd})",
+                    self.name
+                );
+                platform_device(cfg, d, name)
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            {
-                dev_name = d.name().unwrap_or_else(|_| "vpn".to_string());
-            }
+            _ => adapter::acquire(cfg).await?,
+            // Phones create no device of their own: the VPN hands one over.
             #[cfg(any(target_os = "android", target_os = "ios"))]
-            {
-                dev_name = "vpn".to_string();
+            _ => {
+                return Err(Box::new(io::Error::other(
+                    "tun on this platform needs the VPN's file-descriptor",
+                )));
             }
-            info!(
-                "TUN listener '{}' using the platform's device (fd {fd})",
-                self.name
-            );
-            device = Some(d);
-        }
-        // Phones create no device of their own: the VPN hands one over.
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        if device.is_none() {
-            return Err(Box::new(io::Error::other(
-                "tun on this platform needs the VPN's file-descriptor",
-            )));
-        }
-
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let () = for attempt in 0..MAX_TUN_RETRIES {
-            if device.is_some() {
-                break;
-            }
-            let name = device_name_for_attempt(cfg.device.as_deref(), attempt);
-
-            // Rotate IP after the first retry fails (attempt >= 2).
-            // Each /30 subnet spans 4 addresses, so we step by 4.
-            let addr = if attempt >= 2 {
-                let offset = (attempt - 1) * 4;
-                std::net::Ipv4Addr::from(u32::from(base_addr).wrapping_add(offset))
-            } else {
-                base_addr
-            };
-            let ip_display = format!("{addr}/{prefix}");
-
-            // Copy the values we need inside `spawn_blocking` so we don't
-            // borrow `cfg` across the closure boundary.
-            let mtu = cfg.mtu;
-            let inet6 = cfg.inet6_address;
-            let name_for_closure = name.clone();
-            #[cfg(target_os = "windows")]
-            let wintun_file = wintun_file.clone();
-
-            let display_name = name.as_deref().unwrap_or("<platform default>");
-            info!(
-                "creating TUN device '{}' with {} (attempt {}/{})...",
-                display_name,
-                ip_display,
-                attempt + 1,
-                MAX_TUN_RETRIES,
-            );
-
-            match tokio::task::spawn_blocking(move || {
-                let mut builder = tun_rs::DeviceBuilder::new()
-                    .mtu(mtu)
-                    .ipv4(addr, prefix, None);
-                if let Some(v6) = inet6 {
-                    builder = builder.ipv6(v6.addr(), v6.prefix_len());
-                }
-                if let Some(n) = &name_for_closure {
-                    builder = builder.name(n);
-                }
-                // Pin the Wintun DLL we resolved above so tun-rs does not
-                // walk the process DLL search path.
-                #[cfg(target_os = "windows")]
-                {
-                    builder = builder.wintun_file(wintun_file).wintun_log(true);
-                }
-                let device = builder.build_async()?;
-                #[cfg(target_os = "windows")]
-                {
-                    let mut addresses = vec![std::net::IpAddr::V4(addr)];
-                    if let Some(v6) = inet6 {
-                        addresses.push(std::net::IpAddr::V6(v6.addr()));
-                    }
-                    meow_common::outbound_iface::wait_preferred_addresses(
-                        device.if_index()?,
-                        &addresses,
-                    )?;
-                }
-                Ok::<_, io::Error>(device)
-            })
-            .await
-            {
-                Ok(Ok(d)) => {
-                    dev_name = d
-                        .name()
-                        .unwrap_or_else(|_| name.clone().unwrap_or_default());
-                    used_addr = addr;
-                    device = Some(d);
-                    break;
-                }
-                Ok(Err(e)) => {
-                    warn!("failed to create TUN device '{}': {e}", display_name);
-                    last_err = Some(e.to_string());
-                }
-                Err(join_err) => {
-                    warn!(
-                        "spawn_blocking for TUN device '{}' panicked: {join_err}",
-                        display_name
-                    );
-                    last_err = Some(join_err.to_string());
-                }
-            }
-
-            if attempt + 1 >= MAX_TUN_RETRIES {
-                let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
-                return Err(Box::new(io::Error::other(format!(
-                    "failed to create TUN device after {MAX_TUN_RETRIES} attempts{detail}"
-                ))));
-            }
-
-            // The point of retrying is to outlast an asynchronously
-            // closing stale adapter (common on Windows after an unclean
-            // shutdown) — back-to-back attempts would race ahead of the
-            // cleanup they exist to wait for. Bounded by TUN_STARTUP_TIMEOUT
-            // (issue #641).
-            tokio::time::sleep(TUN_CREATE_RETRY_DELAY).await;
         };
-        // SAFETY: the loop either breaks with `device = Some(...)` and
-        // `dev_name` set, or returns `Err` above.
-        let device = device.unwrap();
-
-        let tun_create_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        info!("TUN device '{dev_name}' created in {tun_create_ms:.0}ms");
+        // PaoPao: from here on the route snapshot knows this device is ours
+        // — its routes are never followed, and it is never taken for
+        // another VPN.
+        let dev_name = device.name.clone();
+        let used_addr = device.addr;
+        let prefix = cfg.inet4_address.prefix_len();
+        let reusable = device.reusable();
 
         // Obtain the interface index before moving `device` into `TunDevice`.
         // A platform-owned device may not expose one (and needs none: no
         // routes are installed for it).
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let if_index = if cfg.file_descriptor.is_some() {
-            device.if_index().unwrap_or(0)
+            device.device.if_index().unwrap_or(0)
         } else {
-            device.if_index()?
+            device.device.if_index()?
         };
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let if_index = 0u32;
 
-        // PaoPao: from here on the route snapshot knows this device is ours
-        // — its routes are never followed, and it is never taken for
-        // another VPN.
-        let own_tun = meow_common::route_table::register_own_tun(&dev_name);
         let vpn_manual = meow_common::route_table::install_vpn_manual(cfg.vpn_manual.clone());
 
         // Global route scope (#375): before any routes go in, the
@@ -783,10 +672,18 @@ impl TunListener {
                 // route survives untouched and restore-on-drop is trivial.
                 // The device's own /30 and the fake-IP range (if any) are
                 // inside the /1s already.
-                TunRouteScope::Global => Some(global_route_nets(
-                    cfg.inet6_address.is_some(),
-                    &cfg.route_exclude,
-                )),
+                TunRouteScope::Global => {
+                    #[allow(unused_mut)]
+                    let mut exclude = cfg.route_exclude.clone();
+                    // Known servers of other VPNs, before any route goes in.
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    exclude.extend(
+                        tokio::task::spawn_blocking(vpn_bypass::known_at_start)
+                            .await
+                            .unwrap_or_default(),
+                    );
+                    Some(global_route_nets(cfg.inet6_address.is_some(), &exclude))
+                }
                 TunRouteScope::FakeIp => self.tunnel.resolver().fake_ip_v4_net().map(|n| vec![n]),
             }
         } else {
@@ -819,7 +716,7 @@ impl TunListener {
                                 st.route_conflict = conflict;
                             });
                             outbound_binding::poke();
-                            Some(g)
+                            Some(Arc::new(parking_lot::Mutex::new(g)))
                         }
                         Ok(Err(e)) => {
                             return Err(Box::new(io::Error::other(format!(
@@ -864,13 +761,21 @@ impl TunListener {
         } else {
             None
         };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let vpn_bypass = route_guard
+            .as_ref()
+            .filter(|_| cfg.route_scope == TunRouteScope::Global)
+            .map(|routes| vpn_bypass::Bypass::start(&self.tunnel, Arc::downgrade(routes)));
+        #[cfg(target_os = "linux")]
+        vpn_bypass::pins::TUN_ON.store(vpn_bypass.is_some(), Ordering::Release);
         let device = Arc::new(TunDevice {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             dns_routes,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            vpn_bypass,
             route_guard,
             iface_guard,
-            device,
-            own_tun,
+            adapter: device,
             vpn_manual,
             dns_cache: meow_common::dns_cache::FlushOnDrop::new(capture_dns),
         });
@@ -1010,6 +915,9 @@ impl TunListener {
             notifier.ready(core_done.clone(), udp_flows);
             debug!("TUN listener '{}' readiness signalled", self.name);
         }
+        // From here on a stop is the user's, and the adapter outlives it. A
+        // platform's device goes with its VPN.
+        reusable.store(cfg.file_descriptor.is_none(), Ordering::Release);
 
         let conn_limit: Option<Arc<Semaphore>> = if max_conn > 0 {
             Some(Arc::new(Semaphore::new(max_conn)))
@@ -1132,6 +1040,9 @@ impl TunListener {
             }
         };
 
+        // Only a failure leads here (a stop aborts this task).
+        reusable.store(false, Ordering::Release);
+
         // Ordered teardown (issue #514): the lwIP core begins teardown only
         // once every stack handle is dropped — the pumps hold the split
         // halves and children hold the UDP socket — so abort and JOIN them
@@ -1156,6 +1067,24 @@ impl TunListener {
         drop(tcp_listener);
         result
     }
+}
+
+#[cfg(unix)]
+fn platform_device(
+    cfg: &TunListenerConfig,
+    device: tun_rs::AsyncDevice,
+    name: String,
+) -> adapter::Held<adapter::Adapter> {
+    adapter::Held::new(
+        adapter::Key {
+            device: cfg.device.clone(),
+            mtu: cfg.mtu,
+            inet4: cfg.inet4_address,
+            inet6: cfg.inet6_address,
+        },
+        adapter::Adapter::new(device, name, cfg.inet4_address.addr()),
+        &adapter::STANDBY,
+    )
 }
 
 /// The split default routes of global route scope (#375): more specific

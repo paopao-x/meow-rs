@@ -243,6 +243,7 @@ impl DnsServer {
             return Ok(Self::build_notimp(id, flags, arcount > 0));
         }
 
+        crate::vpn_dns::claim(&domain).await;
         // PaoPao: a name another VPN owns is passed through to that VPN's
         // DNS and its answer returned as received — every record type,
         // ahead of hosts, fake-IP and nameserver policy.
@@ -286,6 +287,14 @@ impl DnsServer {
             };
             return Ok(match resolver.lookup_real_family(&domain, rtype).await {
                 AddressLookupResult::Answer(addr, ttl) => {
+                    if meow_common::route_table::is_vpn_gateway_domain(&domain) {
+                        // Out of the TUN before its client connects to it.
+                        let host = domain.to_string();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            meow_common::vpn_gateway::answered(&host, addr);
+                        })
+                        .await;
+                    }
                     let ttl_secs = ttl.as_secs().clamp(1, u64::from(u32::MAX)) as u32;
                     Self::build_response(id, data, flags, question_len, qtype, addr, ttl_secs)
                 }
@@ -433,6 +442,7 @@ impl DnsServer {
         // Same rule as handle_query: another VPN's names are passed through
         // (an upstream round-trip — never answered from local state).
         if crate::vpn_dns::target_for(&domain).is_some()
+            || crate::vpn_dns::unclaimed(&domain)
             || meow_common::route_table::is_vpn_gateway_domain(&domain)
         {
             return LocalAnswer::Upstream;

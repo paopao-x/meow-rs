@@ -4,16 +4,20 @@
 //! meow-manager-ffi) and the app (meow-paopao's `paopao_data_dir`, which
 //! compiles this same file). Only `std`: meow-paopao includes it by path.
 //!
-//! - Windows: `%APPDATA%\PaoPao`;
-//! - macOS: `~/Library/Application Support/PaoPao`;
-//! - Linux and others: `$XDG_DATA_HOME/paopao-proxy`, else
-//!   `~/.local/share/paopao-proxy`.
+//! `proxy` in the one directory all PaoPao apps share
+//! (`docs/specs/data-directories.md`):
 //!
-//! `PAOPAO_PROXY_DATA` overrides it, as does a directory passed in
-//! (`--data`). Until 0.1.0 every desktop used `~/.local/share/paopao-proxy`:
-//! that one, found where the standard one is not yet, is moved over once
-//! ([`resolve`]); a `--data` naming it (a login item registered then) means
-//! the standard one. What runs on the old one is stopped first
+//! - Windows: `%LOCALAPPDATA%\PaoPao\proxy`;
+//! - macOS: `~/Library/Application Support/PaoPao/proxy`;
+//! - Linux and others: `$XDG_DATA_HOME/paopao/proxy`, else
+//!   `~/.local/share/paopao/proxy`.
+//!
+//! `PAOPAO_HOME` replaces the shared directory, `PAOPAO_PROXY_DATA` this
+//! app's, as does a directory passed in (`--data`). Earlier places
+//! ([`legacy`]: `~/.local/share/paopao-proxy` on every desktop, then the
+//! shared directory itself on Windows and macOS), found where the standard
+//! one is not yet, are moved over once ([`resolve`]); a `--data` naming one
+//! (a login item registered then) means the standard one. What runs on the old one is stopped first
 //! ([`stop_what_runs`]: an older tray or PaoPao Menu, its core, the
 //! privileged helper's core), so nothing writes there after the move; the
 //! next start brings the core back on the new one.
@@ -23,6 +27,9 @@ use std::path::{Path, PathBuf};
 /// The override's environment variable.
 pub const OVERRIDE: &str = "PAOPAO_PROXY_DATA";
 
+/// The shared directory's.
+pub const TOP_OVERRIDE: &str = "PAOPAO_HOME";
+
 /// What the directory is found from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Env {
@@ -30,8 +37,12 @@ pub struct Env {
     pub os: String,
     /// `HOME`, else `USERPROFILE`.
     pub home: PathBuf,
-    /// `APPDATA` (Windows).
+    /// `APPDATA` (Windows): where it was.
     pub appdata: Option<PathBuf>,
+    /// `LOCALAPPDATA` (Windows).
+    pub local_appdata: Option<PathBuf>,
+    /// [`TOP_OVERRIDE`].
+    pub top_override: Option<PathBuf>,
     /// `XDG_DATA_HOME`.
     pub xdg_data_home: Option<PathBuf>,
     /// [`OVERRIDE`].
@@ -52,37 +63,81 @@ impl Env {
                 .or_else(|| var("USERPROFILE"))
                 .unwrap_or_else(|| PathBuf::from(".")),
             appdata: var("APPDATA"),
+            local_appdata: var("LOCALAPPDATA"),
+            top_override: var(TOP_OVERRIDE),
             xdg_data_home: var("XDG_DATA_HOME"),
             data_override: var(OVERRIDE),
         }
     }
 }
 
-/// The platform's place for it (no override).
-pub fn standard(env: &Env) -> PathBuf {
+/// The directory all PaoPao apps share, one folder each.
+pub fn top(env: &Env) -> PathBuf {
+    if let Some(top) = &env.top_override {
+        return top.clone();
+    }
     match env.os.as_str() {
         "windows" => env
-            .appdata
+            .local_appdata
             .clone()
-            .unwrap_or_else(|| env.home.join("AppData").join("Roaming"))
+            .unwrap_or_else(|| env.home.join("AppData").join("Local"))
             .join("PaoPao"),
         "macos" => env
             .home
             .join("Library")
             .join("Application Support")
             .join("PaoPao"),
-        _ => env
-            .xdg_data_home
-            .clone()
-            .filter(|d| d.is_absolute())
-            .unwrap_or_else(|| env.home.join(".local").join("share"))
-            .join("paopao-proxy"),
+        _ => xdg_data(env).join("paopao"),
     }
 }
 
-/// Where every desktop kept it before.
-pub fn legacy(env: &Env) -> PathBuf {
-    env.home.join(".local").join("share").join("paopao-proxy")
+fn xdg_data(env: &Env) -> PathBuf {
+    env.xdg_data_home
+        .clone()
+        .filter(|d| d.is_absolute())
+        .unwrap_or_else(|| env.home.join(".local").join("share"))
+}
+
+/// The platform's place for it (no override of this app's).
+pub fn standard(env: &Env) -> PathBuf {
+    top(env).join("proxy")
+}
+
+/// Where it was before, the latest first.
+pub fn legacy(env: &Env) -> Vec<PathBuf> {
+    let first = env.home.join(".local").join("share").join("paopao-proxy");
+    match env.os.as_str() {
+        "windows" => vec![
+            env.appdata
+                .clone()
+                .unwrap_or_else(|| env.home.join("AppData").join("Roaming"))
+                .join("PaoPao"),
+            first,
+        ],
+        "macos" => vec![top(env), first],
+        _ => {
+            let xdg = xdg_data(env).join("paopao-proxy");
+            if xdg == first {
+                vec![first]
+            } else {
+                vec![xdg, first]
+            }
+        }
+    }
+}
+
+/// In an earlier place that is the shared directory now: not this app's.
+fn is_others(name: &std::ffi::OsStr) -> bool {
+    ["device", "video", "proxy", "account", "host.json"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+        || name.to_string_lossy().contains(".moving-")
+}
+
+/// This app's data is in `dir` (an earlier place).
+fn has_data(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .is_ok_and(|entries| entries.flatten().any(|e| !is_others(&e.file_name())))
 }
 
 /// The directory, and what happened finding it.
@@ -107,7 +162,7 @@ pub fn resolve(env: &Env, given: Option<&Path>) -> Resolved {
 /// [`resolve`], with `stop` called on the old directory right before it
 /// moves (only then).
 pub fn resolve_with(env: &Env, given: Option<&Path>, stop: impl FnOnce(&Path)) -> Resolved {
-    let old = legacy(env);
+    let earlier = legacy(env);
     let new = standard(env);
     let as_is = |dir: PathBuf| Resolved {
         dir,
@@ -115,7 +170,7 @@ pub fn resolve_with(env: &Env, given: Option<&Path>, stop: impl FnOnce(&Path)) -
         problem: None,
     };
     match given.filter(|g| !g.as_os_str().is_empty()) {
-        Some(g) if g != old.as_path() || old == new => return as_is(g.to_owned()),
+        Some(g) if !earlier.iter().any(|old| old == g) => return as_is(g.to_owned()),
         Some(_) => {}
         None => {
             if let Some(o) = &env.data_override {
@@ -123,9 +178,13 @@ pub fn resolve_with(env: &Env, given: Option<&Path>, stop: impl FnOnce(&Path)) -
             }
         }
     }
-    if old == new || new.exists() || !old.is_dir() {
+    // A replaced shared directory starts empty: the real data stays.
+    if new.exists() || env.top_override.is_some() {
         return as_is(new);
     }
+    let Some(old) = earlier.into_iter().find(|old| has_data(old)) else {
+        return as_is(new);
+    };
     stop(&old);
     match move_dir(&old, &new) {
         Ok(()) => Resolved {
@@ -145,18 +204,19 @@ pub fn resolve_with(env: &Env, given: Option<&Path>, stop: impl FnOnce(&Path)) -
 /// a file of it still open). The copy is made beside `to` and renamed to
 /// it once whole, so a second process starting meanwhile (the tray and the
 /// app start together) never takes a half copy; one that fails is taken
-/// back.
+/// back. `from` may hold `to` and what other apps keep there: those stay.
 fn move_dir(from: &Path, to: &Path) -> Result<(), String> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    if std::fs::rename(from, to).is_ok() {
+    let shared = to.starts_with(from) || has_others(from);
+    if !shared && std::fs::rename(from, to).is_ok() {
         return Ok(());
     }
     let mut staged = to.as_os_str().to_owned();
     staged.push(format!(".moving-{}", std::process::id()));
     let staged = PathBuf::from(staged);
-    let copied = copy_dir(from, &staged)
+    let copied = copy_dir(from, &staged, shared)
         .and_then(|()| std::fs::rename(&staged, to).map_err(|e| format!("{}: {e}", to.display())));
     if let Err(e) = copied {
         let _ = std::fs::remove_dir_all(&staged);
@@ -164,21 +224,39 @@ fn move_dir(from: &Path, to: &Path) -> Result<(), String> {
         return if to.is_dir() { Ok(()) } else { Err(e) };
     }
     // What stays (a file in use) is left; the copy is the directory now.
-    let _ = std::fs::remove_dir_all(from);
+    if shared {
+        for entry in std::fs::read_dir(from).into_iter().flatten().flatten() {
+            if is_others(&entry.file_name()) {
+                continue;
+            }
+            let path = entry.path();
+            let _ = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+        }
+    } else {
+        let _ = std::fs::remove_dir_all(from);
+    }
     Ok(())
 }
 
-fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+fn has_others(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| is_others(&e.file_name())))
+}
+
+/// `mine`: `from` is the shared directory, only this app's part of it.
+fn copy_dir(from: &Path, to: &Path, mine: bool) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
     let entries = std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("{}: {e}", from.display()))?;
+        if mine && is_others(&entry.file_name()) {
+            continue;
+        }
         let (src, dst) = (entry.path(), to.join(entry.file_name()));
         let kind = entry
             .file_type()
             .map_err(|e| format!("{}: {e}", src.display()))?;
         if kind.is_dir() {
-            copy_dir(&src, &dst)?;
+            copy_dir(&src, &dst, false)?;
         } else if kind.is_file() {
             std::fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", src.display()))?;
         }
@@ -353,6 +431,8 @@ mod tests {
             os: os.into(),
             home: home.to_owned(),
             appdata: None,
+            local_appdata: None,
+            top_override: None,
             xdg_data_home: None,
             data_override: None,
         }
@@ -362,37 +442,41 @@ mod tests {
     fn each_platform_has_its_place() {
         let home = Path::new("/home/u");
         let mut w = env("windows", Path::new(r"C:\Users\u"));
-        w.appdata = Some(r"C:\Users\u\AppData\Roaming".into());
+        w.local_appdata = Some(r"C:\Users\u\AppData\Local".into());
         assert_eq!(
             standard(&w),
-            Path::new(r"C:\Users\u\AppData\Roaming").join("PaoPao")
+            Path::new(r"C:\Users\u\AppData\Local")
+                .join("PaoPao")
+                .join("proxy")
         );
+        w.top_override = Some("/x".into());
+        assert_eq!(standard(&w), Path::new("/x/proxy"));
         assert_eq!(
             standard(&env("macos", Path::new("/Users/u"))),
-            Path::new("/Users/u/Library/Application Support/PaoPao")
+            Path::new("/Users/u/Library/Application Support/PaoPao/proxy")
         );
         let mut l = env("linux", home);
-        assert_eq!(standard(&l), Path::new("/home/u/.local/share/paopao-proxy"));
+        assert_eq!(standard(&l), Path::new("/home/u/.local/share/paopao/proxy"));
         // Absolute on the host running the test (\data is not on Windows).
         let xdg = std::env::temp_dir().join("data-u");
         l.xdg_data_home = Some(xdg.clone());
-        assert_eq!(standard(&l), xdg.join("paopao-proxy"));
+        assert_eq!(standard(&l), xdg.join("paopao").join("proxy"));
         // Relative: not a base directory (the XDG spec says ignore it).
         l.xdg_data_home = Some("data".into());
-        assert_eq!(standard(&l), Path::new("/home/u/.local/share/paopao-proxy"));
+        assert_eq!(standard(&l), Path::new("/home/u/.local/share/paopao/proxy"));
     }
 
     #[test]
     fn the_old_directory_moves_over_once() {
         let home = scratch("move");
         let e = env("macos", &home);
-        let old = legacy(&e);
+        let old = legacy(&e).pop().unwrap();
         std::fs::create_dir_all(old.join("core-service")).unwrap();
         std::fs::write(old.join("proxy.json"), "{\"subscriptions\":[]}").unwrap();
         std::fs::write(old.join("core-service").join("config.json"), "{}").unwrap();
 
         let r = resolve_with(&e, None, never);
-        let new = home.join("Library/Application Support/PaoPao");
+        let new = home.join("Library/Application Support/PaoPao/proxy");
         assert_eq!(r.dir, new);
         assert_eq!(r.moved_from.as_deref(), Some(old.as_path()));
         assert_eq!(r.problem, None);
@@ -413,14 +497,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// 0.2 kept it in the shared directory itself, beside what the other
+    /// apps have there now.
+    #[test]
+    fn it_leaves_the_shared_directory_and_the_others_in_it() {
+        for os in ["macos", "windows"] {
+            let home = scratch(&format!("shared-{os}"));
+            let e = env(os, &home);
+            let old = legacy(&e).remove(0);
+            std::fs::create_dir_all(old.join("core-service")).unwrap();
+            std::fs::create_dir_all(old.join("video").join("books")).unwrap();
+            for f in ["proxy.json", "host.json", "core-service/config.json"] {
+                std::fs::write(old.join(f), f).unwrap();
+            }
+            let r = resolve_with(&e, Some(&old), never);
+            assert_eq!(r.dir, standard(&e), "{:?}", r.problem);
+            assert_eq!(r.moved_from.as_deref(), Some(old.as_path()));
+            assert!(r.dir.join("proxy.json").is_file());
+            assert!(r.dir.join("core-service/config.json").is_file());
+            assert!(!r.dir.join("video").exists());
+            assert!(!old.join("proxy.json").exists() && !old.join("core-service").exists());
+            assert!(old.join("video/books").is_dir() && old.join("host.json").is_file());
+            // Only the others are left there: a new start finds nothing.
+            std::fs::remove_dir_all(&r.dir).unwrap();
+            assert_eq!(resolve_with(&e, None, never).moved_from, None);
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
     #[test]
     fn a_login_item_naming_the_old_one_gets_the_new_one() {
         let home = scratch("given");
         let e = env("windows", &home);
-        std::fs::create_dir_all(legacy(&e)).unwrap();
-        std::fs::write(legacy(&e).join("proxy.json"), "{}").unwrap();
-        let r = resolve_with(&e, Some(&legacy(&e)), never);
-        assert_eq!(r.dir, home.join("AppData").join("Roaming").join("PaoPao"));
+        let old = legacy(&e).pop().unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("proxy.json"), "{}").unwrap();
+        let r = resolve_with(&e, Some(&old), never);
+        assert_eq!(r.dir, home.join("AppData/Local/PaoPao/proxy"));
         assert!(r.dir.join("proxy.json").is_file());
         // Any other directory passed in is used as it is.
         let other = home.join("elsewhere");
@@ -429,31 +542,25 @@ mod tests {
     }
 
     #[test]
-    fn the_override_is_used_as_it_is() {
+    fn the_overrides_are_used_as_they_are() {
         let home = scratch("override");
         let mut e = env("macos", &home);
-        std::fs::create_dir_all(legacy(&e)).unwrap();
+        let old = legacy(&e).pop().unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("proxy.json"), "{}").unwrap();
         e.data_override = Some(home.join("mine"));
         let r = resolve_with(&e, None, never);
         assert_eq!(r.dir, home.join("mine"));
         assert_eq!(r.moved_from, None);
-        // Nothing moved for it.
-        assert!(legacy(&e).is_dir());
         // Passed in, it still wins over the override.
         let given = home.join("given");
         assert_eq!(resolve_with(&e, Some(&given), never).dir, given);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn linux_stays_where_it_was() {
-        let home = scratch("linux");
-        let e = env("linux", &home);
-        std::fs::create_dir_all(legacy(&e)).unwrap();
+        // Another shared directory: a set of its own.
+        e.data_override = None;
+        e.top_override = Some(home.join("top"));
         let r = resolve_with(&e, None, never);
-        assert_eq!(r.dir, legacy(&e));
-        assert_eq!(r.moved_from, None);
-        assert_eq!(resolve_with(&e, Some(&legacy(&e)), never).dir, legacy(&e));
+        assert_eq!((r.dir, r.moved_from), (home.join("top/proxy"), None));
+        assert!(old.join("proxy.json").is_file());
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -464,7 +571,7 @@ mod tests {
         std::fs::create_dir_all(from.join("a/b")).unwrap();
         std::fs::write(from.join("a/b/c.json"), "c").unwrap();
         std::fs::write(from.join("proxy.json"), "p").unwrap();
-        copy_dir(&from, &to).unwrap();
+        copy_dir(&from, &to, false).unwrap();
         assert_eq!(std::fs::read_to_string(to.join("a/b/c.json")).unwrap(), "c");
         assert_eq!(std::fs::read_to_string(to.join("proxy.json")).unwrap(), "p");
         // Moved where it is already there (another process won): fine,
@@ -495,7 +602,7 @@ mod tests {
     fn what_runs_on_the_old_one_is_stopped_before_it_moves() {
         let home = scratch("stop");
         let e = env("windows", &home);
-        let old = legacy(&e);
+        let old = legacy(&e).pop().unwrap();
         std::fs::create_dir_all(old.join("meow")).unwrap();
         std::fs::write(old.join("meow").join("core.pid"), "4242").unwrap();
         let mut seen = Vec::new();

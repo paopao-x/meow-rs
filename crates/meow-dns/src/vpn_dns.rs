@@ -11,7 +11,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
@@ -31,7 +31,101 @@ const UDP_BUF: usize = 4096;
 
 /// The other VPN's DNS for `domain`, if the name is one of its own.
 pub fn target_for(domain: &str) -> Option<VpnDns> {
-    meow_common::route_table::vpn_dns_for(domain)
+    meow_common::route_table::vpn_dns_for(domain).or_else(|| {
+        let mut all = catch_all()?;
+        let name = normal(domain);
+        CLAIMS.lock().get(&all, &name).filter(|own| *own)?;
+        all.suffix = name;
+        Some(all)
+    })
+}
+
+/// How long the VPN's DNS gets to say whether a name is its own: every new
+/// name waits for it.
+const CLAIM_WAIT: Duration = Duration::from_millis(800);
+const CLAIM_FOR: Duration = Duration::from_secs(600);
+/// A DNS that did not answer is asked again sooner.
+const NO_ANSWER_FOR: Duration = Duration::from_secs(10);
+
+/// Which names a VPN without domains of its own was found to own.
+struct Claims {
+    /// Whose DNS said so; another one starts over.
+    of: Option<VpnDns>,
+    names: Option<lru::LruCache<String, (bool, Instant)>>,
+}
+
+static CLAIMS: parking_lot::Mutex<Claims> = parking_lot::Mutex::new(Claims {
+    of: None,
+    names: None,
+});
+
+impl Claims {
+    fn get(&mut self, of: &VpnDns, name: &str) -> Option<bool> {
+        if self.of.as_ref() != Some(of) {
+            return None;
+        }
+        let (own, until) = *self.names.as_mut()?.get(name)?;
+        (Instant::now() < until).then_some(own)
+    }
+
+    fn put(&mut self, of: &VpnDns, name: String, own: bool, ttl: Duration) {
+        if self.of.as_ref() != Some(of) {
+            self.of = Some(of.clone());
+            self.names = None;
+        }
+        self.names
+            .get_or_insert_with(|| {
+                lru::LruCache::new(std::num::NonZeroUsize::new(1024).expect("not zero"))
+            })
+            .put(name, (own, Instant::now() + ttl));
+    }
+}
+
+fn normal(domain: &str) -> String {
+    domain.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// The VPN DNS that may own any name, while that VPN has routes to tell its
+/// own by.
+fn catch_all() -> Option<VpnDns> {
+    let all = meow_common::route_table::catch_all_vpn_dns()?;
+    meow_common::outbound_iface::has_other_vpn_routes().then_some(all)
+}
+
+/// Whether [`claim`] has yet to ask about `domain`.
+pub(crate) fn unclaimed(domain: &str) -> bool {
+    catch_all().is_some_and(|all| CLAIMS.lock().get(&all, &normal(domain)).is_none())
+}
+
+/// A VPN that pushes DNS servers but no domains (AnyLink) answers intranet
+/// names without saying which they are; nobody else knows them. Its DNS is
+/// asked about a new name once: when the address lies inside the routes that
+/// VPN pushed, the name is its own and [`target_for`] passes it through from
+/// then on. The system would ask that DNS for every name anyway.
+pub async fn claim(domain: &str) {
+    let Some(all) = catch_all() else { return };
+    let name = normal(domain);
+    if name.is_empty()
+        || name.ends_with(".arpa")
+        || name.ends_with(".local")
+        || name.parse::<IpAddr>().is_ok()
+        || meow_common::route_table::vpn_dns_for(&name).is_some()
+        || meow_common::route_table::is_vpn_gateway_domain(&name)
+        || CLAIMS.lock().get(&all, &name).is_some()
+    {
+        return;
+    }
+    let answer = tokio::time::timeout(CLAIM_WAIT, lookup_family(&name, RecordType::A, &all)).await;
+    let (own, ttl) = match answer {
+        Ok(FamilyAnswer::Addrs(ips, _)) => (
+            ips.iter()
+                .any(|ip| meow_common::outbound_iface::other_vpn_route(*ip).is_some()),
+            CLAIM_FOR,
+        ),
+        Ok(FamilyAnswer::NoData | FamilyAnswer::NxDomain) => (false, CLAIM_FOR),
+        Ok(FamilyAnswer::Failed) | Err(_) => (false, NO_ANSWER_FOR),
+    };
+    CLAIMS.lock().put(&all, name, own, ttl);
 }
 
 /// Send `query` (a complete DNS message) to the VPN's servers in order and
@@ -264,6 +358,58 @@ mod tests {
             ));
         }
         resp.to_vec().unwrap()
+    }
+
+    /// AnyLink pushes a DNS server and prefixes, never a domain. One test:
+    /// the published tables are process-wide.
+    #[test]
+    fn a_vpn_without_domains_owns_only_what_was_claimed() {
+        use meow_common::route_table::{self as rt, IfaceDns, RawRoute, RouteIfaceKind};
+        rt::publish_route_table(rt::RouteTable::build(
+            [RawRoute {
+                net: "10.0.0.0/8".parse().unwrap(),
+                iface: "sslcon".into(),
+                index: 7,
+                gateway: None,
+                metric: 6,
+                table: Some(254),
+                scoped: false,
+            }],
+            |_| false,
+            |_| RouteIfaceKind::OtherVpn,
+        ));
+        let dns = |servers: &[&str], domains: &[&str]| IfaceDns {
+            iface: "sslcon".into(),
+            kind: RouteIfaceKind::OtherVpn,
+            servers: servers.iter().map(|s| s.parse().unwrap()).collect(),
+            domains: domains.iter().map(|d| (*d).to_owned()).collect(),
+        };
+        rt::publish_iface_dns(vec![dns(&["10.8.0.1"], &[])]);
+        assert!(catch_all().is_none(), "left alone only when asked to");
+        meow_common::outbound_iface::set_unbound_follows_routes(true);
+        let all = catch_all().expect("servers without domains");
+        assert!(unclaimed("git.corp.example"));
+        assert!(target_for("git.corp.example").is_none());
+        let mut claims = CLAIMS.lock();
+        claims.put(&all, "git.corp.example".into(), true, CLAIM_FOR);
+        claims.put(&all, "www.example.org".into(), false, CLAIM_FOR);
+        claims.put(&all, "old.example".into(), true, Duration::ZERO);
+        drop(claims);
+        let own = target_for("GIT.corp.example.").unwrap();
+        assert_eq!(own.iface.as_deref(), Some("sslcon"));
+        assert_eq!(own.servers, all.servers);
+        assert!(target_for("www.example.org").is_none());
+        assert!(!unclaimed("www.example.org"));
+        assert!(unclaimed("old.example"));
+        // Another DNS (reconnected elsewhere) starts over; one that names
+        // its domains is asked for those only.
+        rt::publish_iface_dns(vec![dns(&["10.9.0.1"], &[])]);
+        assert!(target_for("git.corp.example").is_none());
+        rt::publish_iface_dns(vec![dns(&["10.9.0.1"], &["corp.example"])]);
+        assert!(catch_all().is_none());
+        meow_common::outbound_iface::set_unbound_follows_routes(false);
+        rt::clear_iface_dns();
+        rt::clear_route_table();
     }
 
     /// A UDP server on loopback answering every A query with `ip`

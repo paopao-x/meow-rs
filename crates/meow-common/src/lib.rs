@@ -46,6 +46,7 @@ pub mod rule;
 pub mod sniffer;
 pub mod socket_protect;
 pub mod tunnel_mode;
+pub mod vpn_gateway;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows_dns;
 

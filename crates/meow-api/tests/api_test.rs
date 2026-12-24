@@ -5222,6 +5222,53 @@ async fn put_configs_tun_param_change_reconciles_running_listener() {
     assert_eq!(tun.mtu, Some(9000));
 }
 
+/// PaoPao's reload says that the adapter did not come up, and puts the
+/// config from before back (its rules, no `tun:`): all of it or none.
+#[tokio::test]
+async fn paopao_reload_reports_a_tun_that_did_not_come_up() {
+    let state = test_state(test_raw_config());
+    let old = state.config_path.clone().unwrap();
+    std::fs::write(&old, "mode: rule\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    let next = std::path::Path::new(&old).with_file_name("next.yaml");
+    std::fs::write(
+        &next,
+        "mode: global\ntun:\n  enable: true\nrules:\n  - MATCH,REJECT\n",
+    )
+    .unwrap();
+    let reload = meow_api::routes::paopao_reload(Arc::clone(&state));
+    let why = reload(next.clone()).await.unwrap_err();
+    assert!(why.starts_with("tun: "), "{why}");
+    let resp = create_router(Arc::clone(&state))
+        .oneshot(
+            Request::builder()
+                .uri("/configs")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let said: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(said["tun-enable"], false);
+    assert_eq!(said["tun-wanted"], false);
+    assert!(!state.tunnel.has_tun());
+    let raw = state.raw_config.read().clone();
+    assert!(raw.tun.is_none_or(|t| !t.enable));
+    assert_eq!(raw.rules.unwrap(), ["MATCH,DIRECT"]);
+
+    // Off again takes the running adapter down, without an error.
+    let (handle, stopped) = fake_tun_handle();
+    state.tunnel.set_tun_handle(handle).await;
+    state.raw_config.write().tun = Some(serde_yaml::from_str("enable: true").unwrap());
+    reload(old.into()).await.unwrap();
+    assert!(stopped.load(Ordering::SeqCst));
+    assert!(!state.tunnel.has_tun());
+}
+
 /// Companion invariant: a semantically identical `tun:` section must NOT
 /// restart — the committed config spells `mtu: 1500` explicitly while the
 /// candidate omits it (same parsed default), which the `TunConfig` diff

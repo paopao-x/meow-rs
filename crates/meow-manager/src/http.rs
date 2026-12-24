@@ -52,6 +52,7 @@ pub fn router(manager: Shared, token: &str) -> Router {
     Router::new()
         .route("/manager/status", get(status))
         .route("/manager/core/start", post(start))
+        .route("/manager/core/tun", post(switch_tun))
         .route("/manager/core/stop", post(stop))
         .route("/manager/core/restart", post(restart))
         .route("/manager/settings", patch(settings))
@@ -156,6 +157,27 @@ async fn start(State(api): State<Api>, bytes: axum::body::Bytes) -> Response {
             }
         };
         m.start(run, req.system_proxy)
+    })
+    .await
+}
+
+#[derive(Default, Deserialize)]
+struct SwitchTun {
+    on: bool,
+    /// The app's build input; else the one the core keeps.
+    #[serde(default)]
+    input: Option<Value>,
+}
+
+/// 虚拟网卡 in the running core: `{switched}`; false: only a start does it.
+async fn switch_tun(State(api): State<Api>, bytes: axum::body::Bytes) -> Response {
+    let req: SwitchTun = match body(&bytes) {
+        Ok(r) => r,
+        Err(r) => return (StatusCode::BAD_REQUEST, Json(r.to_json())).into_response(),
+    };
+    with(&api, move |m| {
+        m.switch_live(req.on, req.input)
+            .map(|switched| json!({ "switched": switched }))
     })
     .await
 }

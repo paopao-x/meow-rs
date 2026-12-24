@@ -1049,6 +1049,10 @@ struct ConfigResponse {
     /// runtime state so nyanpasu can correctly render its toggle.
     #[serde(rename = "tun-enable")]
     tun_enable: bool,
+    /// The config asks for the TUN: with `tun-enable` false it is still
+    /// coming up; both false after a start with one: it failed.
+    #[serde(rename = "tun-wanted")]
+    tun_wanted: bool,
 }
 
 async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse> {
@@ -1069,6 +1073,7 @@ async fn get_configs(State(state): State<Arc<AppState>>) -> Json<ConfigResponse>
             .unwrap_or_else(|| "0.0.0.0".to_string()),
         ipv6: meow_config::effective_ipv6(raw.ipv6),
         tun_enable: state.tunnel.has_tun(),
+        tun_wanted: raw.tun.as_ref().is_some_and(|t| t.enable),
     })
 }
 
@@ -1639,7 +1644,9 @@ async fn commit_raw_candidate(
     let (dns, prior_resolver) = apply_raw_to_tunnel(candidate.clone(), state).await?;
     // `apply_raw_to_tunnel` publishes through `update_routing`, which keeps
     // tracked TCP: a flush must cancel the flows that predate the binding.
-    swap_config_and_reconcile_tun(
+    // A warm mutation never changes `tun:`; a listener that had to be built
+    // again (fake-IP inputs) and failed is logged there.
+    let _ = swap_config_and_reconcile_tun(
         state,
         candidate,
         dns,
@@ -2902,8 +2909,9 @@ async fn spawn_tun_from_raw(
 /// On an off→on transition, if the TUN listener fails to start the stored
 /// config is rolled back (`tun.enable` set to `false`) to prevent state
 /// inconsistency (the HTTP API would report TUN as enabled but nothing is
-/// actually running).  The HTTP response is still 204 — the error is
-/// logged but not surfaced to the caller.
+/// actually running) and the reason is returned. `PUT /configs` still
+/// answers 204 then (its clients read `tun-enable`); PaoPao's own reload
+/// puts the previous config back and says why ([`paopao_reload`]).
 ///
 /// `dns` is the candidate's rebuilt [`meow_config::DnsConfig`] when its
 /// DNS-relevant inputs changed (`Some`), already validated by the caller —
@@ -2931,7 +2939,7 @@ async fn swap_config_and_reconcile_tun(
     prior_resolver: Arc<meow_dns::Resolver>,
     mut preinstalled: PreinstalledBinding,
     tracked_tcp: TrackedTcp,
-) {
+) -> Result<(), String> {
     debug_assert!(
         CONFIG_MUTATION.try_lock().is_err(),
         "caller must hold the CONFIG_MUTATION lane"
@@ -3078,16 +3086,18 @@ async fn swap_config_and_reconcile_tun(
                     if let Some(ref mut tun) = state.raw_config.write().tun {
                         tun.enable = false;
                     }
+                    return Err("the listener returned no handle".into());
                 }
                 Err(e) => {
                     warn!("TUN listener failed to restart: {e} (config rolled back)");
                     if let Some(ref mut tun) = state.raw_config.write().tun {
                         tun.enable = false;
                     }
+                    return Err(e);
                 }
             }
         }
-        return;
+        return Ok(());
     }
     if let Some(snapshot) = snapshot {
         // off → on. Defensive: if a handle somehow outlives a raw config
@@ -3115,6 +3125,7 @@ async fn swap_config_and_reconcile_tun(
                 if let Some(ref mut tun) = state.raw_config.write().tun {
                     tun.enable = false;
                 }
+                return Err("the listener returned no handle".into());
             }
             Err(e) => {
                 // TUN failed to start — roll back tun.enable to false so
@@ -3124,6 +3135,7 @@ async fn swap_config_and_reconcile_tun(
                 if let Some(ref mut tun) = state.raw_config.write().tun {
                     tun.enable = false;
                 }
+                return Err(e);
             }
         }
     } else {
@@ -3131,6 +3143,7 @@ async fn swap_config_and_reconcile_tun(
         state.tunnel.stop_tun().await;
         info!("TUN listener stopped via config reload");
     }
+    Ok(())
 }
 
 /// A committed mutation's TUN listener came up with the global-route binding
@@ -3185,7 +3198,8 @@ struct PutConfigsBody {
 /// PaoPao's rebuilt config run as `PUT /configs` with its `path` runs one
 /// (read, checked, swapped in under the mutation lane); the answer's
 /// message when the core refuses it, the running config untouched.
-pub(crate) fn paopao_reload(state: Arc<AppState>) -> crate::paopao::Reload {
+#[doc(hidden)]
+pub fn paopao_reload(state: Arc<AppState>) -> crate::paopao::Reload {
     Arc::new(move |path: std::path::PathBuf| {
         let state = Arc::clone(&state);
         Box::pin(async move {
@@ -3196,10 +3210,24 @@ pub(crate) fn paopao_reload(state: Arc<AppState>) -> crate::paopao::Reload {
             // In place: the connections whose line the new config still
             // has run on (the user changed a setting, a
             // refresh brought lines), unlike an outside `PUT /configs`.
-            let res = apply_configs(state, false, body, true).await;
+            let mut tun_error = None;
+            let res = apply_configs(Arc::clone(&state), false, body, true, &mut tun_error).await;
             let status = res.status();
             if status.is_success() {
-                return Ok(());
+                let Some(why) = tun_error else { return Ok(()) };
+                // All of it or none: the new config's DNS and rules are made
+                // for the adapter. The config file still has the one before.
+                if let Some(path) = state.config_path.clone().filter(|p| !p.is_empty()) {
+                    let body = PutConfigsBody {
+                        path: Some(path),
+                        payload: None,
+                    };
+                    let back = apply_configs(state, false, body, true, &mut None).await;
+                    if !back.status().is_success() {
+                        warn!("the config before is not back: {}", back.status());
+                    }
+                }
+                return Err(format!("tun: {why}"));
             }
             let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
                 .await
@@ -3218,18 +3246,20 @@ async fn put_configs(
     Json(body): Json<PutConfigsBody>,
 ) -> Response {
     let force = params.get("force").is_some_and(|v| v == "true");
-    apply_configs(state, force, body, false).await
+    apply_configs(state, force, body, false, &mut None).await
 }
 
 /// `PUT /configs`; `keep_connections` (PaoPao's own reload,
 /// [`paopao_reload`]): the routing swap keeps the established connections
 /// whose line the new config still has ([`meow_tunnel::Tunnel::reload_routing_keeping`])
-/// instead of closing them all (the cold reload's contract).
+/// instead of closing them all (the cold reload's contract). `tun_error`:
+/// why the TUN the config asks for is not up, though the rest is in.
 async fn apply_configs(
     state: Arc<AppState>,
     force: bool,
     body: PutConfigsBody,
     keep_connections: bool,
+    tun_error: &mut Option<String>,
 ) -> Response {
     let yaml =
         match (body.path, body.payload) {
@@ -3459,7 +3489,7 @@ async fn apply_configs(
         let prior_resolver = state.tunnel.resolver();
         // No `reload_routing` ran, so tracked TCP predating the binding
         // is still live.
-        swap_config_and_reconcile_tun(
+        let tun = swap_config_and_reconcile_tun(
             &state,
             raw_config,
             None,
@@ -3468,6 +3498,7 @@ async fn apply_configs(
             TrackedTcp::Cancel,
         )
         .await;
+        *tun_error = tun.err();
         return StatusCode::NO_CONTENT.into_response();
     };
     let meow_config::RebuildResult {
@@ -3631,7 +3662,7 @@ async fn apply_configs(
     // tracked TCP flow; any admitted since dialled under the binding. The
     // kept ones (PaoPao's) are cancelled there only when the outbound
     // binding changed under them.
-    swap_config_and_reconcile_tun(
+    let tun = swap_config_and_reconcile_tun(
         &state,
         raw_config,
         dns,
@@ -3644,6 +3675,7 @@ async fn apply_configs(
         },
     )
     .await;
+    *tun_error = tun.err();
 
     StatusCode::NO_CONTENT.into_response()
 }

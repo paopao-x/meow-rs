@@ -37,6 +37,7 @@ use crate::rules::{
 };
 
 pub use groups::{clash_auto_group, clash_group};
+pub use sections::tun_adapter;
 
 /// Supported interpreter stages (schema identifiers, not routing data).
 /// The profile's `order` chooses their actual execution order. Privacy
@@ -621,6 +622,13 @@ pub fn build_clash_config(input: &EmitInput<'_>) -> ClashConfig {
                 rt.outbound.as_ref(),
                 plan.profile().known_vpn_clients(),
             ),
+        );
+    } else if let Some(vpn) = &rt.vpn {
+        // The proxy port alone: another VPN's names and prefixes are left
+        // to it all the same.
+        c.insert(
+            "tun".into(),
+            serde_json::json!({"enable": false, "follow-system-routes": vpn.follow_routes}),
         );
     }
     let mut listeners: Vec<Value> = Vec::new();

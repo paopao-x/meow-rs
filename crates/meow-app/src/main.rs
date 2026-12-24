@@ -1901,6 +1901,15 @@ async fn run(
         }
     }
 
+    #[cfg(all(
+        feature = "listener-tun",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    if !config.tun.enable && std::env::var_os(meow_common::route_table::TUN_STANDBY_ENV).is_some() {
+        let ipv6 = raw_config.read().ipv6.unwrap_or(false);
+        tokio::spawn(prepare_tun(ipv6));
+    }
+
     if let Some(on_ready) = on_ready {
         on_ready()?;
     }
@@ -1912,8 +1921,29 @@ async fn run(
     // What is still open ends with the core, and is kept as such.
     history_stats.close_all_connections();
     history_stats.history().save();
+    #[cfg(feature = "listener-tun")]
+    meow_listener::close_tun_standby();
 
     Ok(())
+}
+
+/// Makes the adapter PaoPao's TUN will use ([`meow_paopao::emit::tun_adapter`]),
+/// so that turning it on later only sets routes and DNS. Without the rights
+/// nothing is made, and turning TUN on says so then.
+#[cfg(all(
+    feature = "listener-tun",
+    not(any(target_os = "android", target_os = "ios"))
+))]
+async fn prepare_tun(ipv6: bool) {
+    let made = async {
+        let raw: meow_config::raw::RawTun =
+            serde_json::from_value(meow_paopao::emit::tun_adapter(ipv6).into())?;
+        let tun = meow_config::parse_tun_config(Some(&raw), None)?;
+        anyhow::Ok(meow_listener::prepare_tun(&tun_config_to_listener_config(&tun)).await?)
+    };
+    if let Err(e) = made.await {
+        warn!("TUN device not made ahead of time: {e:#}");
+    }
 }
 
 /// #625: roll the committed `tun.enable` back to false after an initial

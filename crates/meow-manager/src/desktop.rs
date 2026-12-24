@@ -14,13 +14,14 @@
 
 use serde_json::{json, Map, Value};
 use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::login::{Launch, OsLogin};
-use crate::manager::{Builder, Core, Failure, Manager, Parts, Run};
+use crate::manager::{Builder, Core, CoreApi, Failure, Manager, Parts, Run};
 use crate::proxy::{Commands, Os, SystemProxy};
 
 /// The privileged helper's socket (macOS) / named pipe (Windows: the
@@ -403,6 +404,11 @@ impl DesktopCore {
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(err.map_or_else(Stdio::null, Stdio::from));
+        // Linux: the core file itself carries the rights once granted, so
+        // the TUN device can be made ahead of the switch (elsewhere the
+        // service does this). Without them nothing is made.
+        #[cfg(target_os = "linux")]
+        c.env("PAOPAO_TUN_STANDBY", "1");
         if let Some(dir) = self.meow.parent() {
             c.current_dir(dir);
         }
@@ -414,9 +420,26 @@ impl DesktopCore {
         let mut child = c
             .spawn()
             .map_err(|e| Failure::new(format!("{}: {e}", self.meow.display())))?;
-        // A config the core refuses ends it at once: said with its log.
-        std::thread::sleep(Duration::from_millis(600));
-        if let Ok(Some(status)) = child.try_wait() {
+        // A config the core refuses ends it at once: said with its log. Its
+        // API answering says it took it.
+        let api = Manager::read_keys(&run.config)
+            .get("external-controller")
+            .and_then(Value::as_str)
+            .and_then(|a| a.parse::<SocketAddr>().ok());
+        let deadline = Instant::now() + STARTS_WITHIN;
+        let ended = loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                break Some(status);
+            }
+            let up = api.is_some_and(|a| {
+                TcpStream::connect_timeout(&a, Duration::from_millis(20)).is_ok()
+            });
+            if up || Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if let Some(status) = ended {
             return Err(Failure {
                 error: format!("core exited ({status})"),
                 log: Some(log_tail(&log_path)),
@@ -439,10 +462,14 @@ impl Core for DesktopCore {
         // A TUN run with a configured helper belongs to that helper even if
         // its pipe is still starting. Falling back to the user's core would
         // run the service config without the privilege needed for TUN.
-        let helper = tun
-            && self.helper.is_some()
-            && (run.dir == self.helper_run().dir
-                || self.helper.as_ref().is_some_and(HelperClient::installed));
+        let on_its_dir = run.dir == self.helper_run().dir;
+        let helper = self.helper.as_ref().is_some_and(|h| {
+            if tun {
+                on_its_dir || h.installed()
+            } else {
+                on_its_dir && h.installed()
+            }
+        });
         // One core at a time: the other one goes first.
         self.stop_child();
         self.stop_helper();
@@ -544,14 +571,176 @@ impl Core for DesktopCore {
         false
     }
 
+    fn switch_tun(
+        &mut self,
+        on: bool,
+        api: &CoreApi,
+        input: &[u8],
+        was: &[u8],
+    ) -> Option<Result<(), Failure>> {
+        // The user's own core has the privilege only where there is no
+        // helper (Linux: capabilities, asked by the manager).
+        if self.helper.is_some() && !self.on_helper {
+            return None;
+        }
+        // A core started before the authorization never gets the privilege.
+        #[cfg(target_os = "linux")]
+        if on && self.helper.is_none() {
+            let pid = self.child.as_ref().map(Child::id).or(self.adopted)?;
+            if !may_admin_network(pid) {
+                return None;
+            }
+        }
+        // macOS: the helper points the system DNS elsewhere meanwhile; one
+        // that cannot while the core runs (before version 3) starts it.
+        let capture = |on: bool| -> bool {
+            !cfg!(target_os = "macos")
+                || self.helper.as_ref().is_some_and(|h| {
+                    h.call(
+                        &json!({"op": "capture", "on": on}),
+                        Duration::from_secs(15),
+                    )
+                    .is_some_and(|v| v["ok"] == true)
+                })
+        };
+        if cfg!(target_os = "macos") {
+            let version = self
+                .helper
+                .as_ref()?
+                .call(&json!({"op": "status"}), Duration::from_secs(2))?["version"]
+                .as_u64();
+            if version.is_none_or(|v| v < 3) {
+                return None;
+            }
+        }
+        // Put back before the adapter goes: names keep resolving.
+        if !on && !capture(false) {
+            return None;
+        }
+        let taken = put_input(api, input, true);
+        match taken {
+            Ok(()) => {
+                if on {
+                    self.dns_cache_pending = true;
+                    if !capture(true) {
+                        tracing::warn!("the system DNS is as it was with 虚拟网卡 on");
+                    }
+                } else if std::mem::take(&mut self.dns_cache_pending) {
+                    crate::dns_cache::flush_after_capture();
+                }
+                Some(Ok(()))
+            }
+            // A core without this API: a start.
+            Err(Put::Absent) => None,
+            Err(Put::Refused(why)) => {
+                if !on {
+                    capture(true);
+                }
+                if let Err(e) = put_input(api, was, false) {
+                    tracing::warn!("the core's input is not as before: {e:?}");
+                }
+                Some(Err(Failure::new(why)))
+            }
+        }
+    }
+
     fn place(&self, tun: bool) -> Option<Run> {
-        let helper = self.helper.is_some();
-        Some(if tun && helper {
+        // Once authorized the core always runs in the helper, so 虚拟网卡
+        // is switched in the running core and never changes its process.
+        let helper = self
+            .helper
+            .as_ref()
+            .is_some_and(|h| tun || h.installed());
+        Some(if helper {
             self.helper_run()
         } else {
             self.user_run()
         })
     }
+}
+
+/// The process may change the network (`CAP_NET_ADMIN`, bit 12).
+#[cfg(target_os = "linux")]
+fn may_admin_network(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            let hex = s.lines().find_map(|l| l.strip_prefix("CapEff:"))?.trim();
+            u64::from_str_radix(hex, 16).ok()
+        })
+        .is_some_and(|caps| caps & (1 << 12) != 0)
+}
+
+/// How long a started core is watched for refusing its config.
+const STARTS_WITHIN: Duration = Duration::from_millis(600);
+
+/// Why the core did not take an input.
+#[derive(Debug, PartialEq, Eq)]
+enum Put {
+    /// No such API there (404, 501), or it does not answer at all.
+    Absent,
+    Refused(String),
+}
+
+/// `PUT /paopao/input` of the core on this machine; `apply`: built and run
+/// in place, the answer waited for.
+fn put_input(api: &CoreApi, input: &[u8], apply: bool) -> Result<(), Put> {
+    let query = if apply { "?apply=true" } else { "" };
+    let (status, body) =
+        loopback_put(api, &format!("/paopao/input{query}"), input).map_err(|e| match e.kind() {
+            // Reset or gone without an answer: the core went away meanwhile.
+            std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::InvalidInput => Put::Absent,
+            _ => Put::Refused(e.to_string()),
+        })?;
+    let said: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let error = said
+        .pointer("/apply/error")
+        .or_else(|| said.get("error"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    match (status, error) {
+        (404 | 405 | 501, _) => Err(Put::Absent),
+        (200..=299, None) => Ok(()),
+        (_, Some(why)) => Err(Put::Refused(why)),
+        (status, None) => Err(Put::Refused(format!("HTTP {status}"))),
+    }
+}
+
+/// One HTTP/1.0 request over loopback (no client library for one call).
+fn loopback_put(api: &CoreApi, path: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
+    let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, why.to_owned());
+    let addr: SocketAddr = api.controller.parse().map_err(|_| bad("controller"))?;
+    if !addr.ip().is_loopback() || api.secret.contains(['\r', '\n']) {
+        return Err(bad("controller"));
+    }
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+    // A build and a reload (the core gives the build a minute).
+    s.set_read_timeout(Some(Duration::from_secs(90)))?;
+    s.set_write_timeout(Some(Duration::from_secs(10)))?;
+    write!(
+        s,
+        "PUT {path} HTTP/1.0\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        api.secret,
+        body.len()
+    )?;
+    s.write_all(body)?;
+    let mut reply = Vec::new();
+    s.take(4 << 20).read_to_end(&mut reply)?;
+    let split = reply
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+    let status = String::from_utf8_lossy(&reply[..split])
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| std::io::Error::other("no HTTP status"))?;
+    Ok((status, reply[split + 4..].to_vec()))
 }
 
 /// The last lines of the core's log, colours dropped.
@@ -1030,6 +1219,70 @@ mod tests {
         assert!(!core.running());
         assert_eq!(std::fs::read(run.join("config.json")).unwrap(), config);
         assert!(server.join().unwrap().iter().all(|r| r["op"] == "status"));
+    }
+
+    /// One HTTP answer, the request it got.
+    fn core_api(answer: &'static str) -> (CoreApi, std::thread::JoinHandle<String>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = CoreApi {
+            controller: l.local_addr().unwrap().to_string(),
+            secret: "s3".into(),
+        };
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !String::from_utf8_lossy(&got).ends_with('}') {
+                let n = s.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(answer.as_bytes()).unwrap();
+            String::from_utf8(got).unwrap()
+        });
+        (api, t)
+    }
+
+    #[test]
+    fn an_input_put_to_the_core_says_what_came_of_it() {
+        let (api, t) = core_api("HTTP/1.1 200 OK\r\n\r\n{\"apply\":{\"reloaded\":true}}");
+        assert_eq!(put_input(&api, b"{\"a\":1}", true), Ok(()));
+        let got = t.join().unwrap();
+        assert!(got.starts_with("PUT /paopao/input?apply=true HTTP/1.0\r\n"));
+        assert!(got.contains("Authorization: Bearer s3\r\n"));
+        assert!(got.ends_with("\r\n\r\n{\"a\":1}"));
+
+        let (api, t) = core_api("HTTP/1.1 200 OK\r\n\r\n{\"apply\":{\"error\":\"tun: no\"}}");
+        assert_eq!(
+            put_input(&api, b"{}", true),
+            Err(Put::Refused("tun: no".into()))
+        );
+        t.join().unwrap();
+
+        let (api, t) = core_api("HTTP/1.1 404 Not Found\r\n\r\n");
+        assert_eq!(put_input(&api, b"{}", true), Err(Put::Absent));
+        t.join().unwrap();
+        // Nothing listens there any more; never another machine.
+        assert_eq!(put_input(&api, b"{}", true), Err(Put::Absent));
+        let away = CoreApi {
+            controller: "192.0.2.1:80".into(),
+            secret: String::new(),
+        };
+        assert_eq!(put_input(&away, b"{}", true), Err(Put::Absent));
+    }
+
+    /// Once the helper is there the core belongs in it, 虚拟网卡 on or off.
+    #[test]
+    fn the_core_stays_in_an_installed_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("helper.sock");
+        let core = DesktopCore::new(
+            dir.path().join("meow"),
+            dir.path().into(),
+            Some(path.clone()),
+        );
+        assert_ne!(core.place(true), core.place(false));
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(core.place(true), core.place(false));
     }
 
     #[test]

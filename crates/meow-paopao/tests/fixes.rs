@@ -621,9 +621,13 @@ fn vpn_options_only_add_tun_keys() {
     v["runtime"]["vpn"] = json!({"gatewayDomains": ["vpn.corp.example"]});
     v["settings"]["tun"] = json!(false);
     let off = run(&v).config;
-    assert!(off.get("tun").is_none());
+    // The proxy port alone still leaves the other VPN's names to it.
+    assert_eq!(
+        off["tun"],
+        json!({"enable": false, "follow-system-routes": true})
+    );
     v["runtime"].as_object_mut().expect("runtime").remove("vpn");
-    assert_eq!(run(&v).config, off);
+    assert!(run(&v).config.get("tun").is_none());
 }
 
 /// Task `10-12-multi-nic-balance`: `runtime.outbound` chooses the
@@ -726,11 +730,13 @@ fn outbound_options_choose_the_interfaces() {
     // No TUN: nothing is bound, nothing to spread.
     v["settings"]["tun"] = json!(false);
     let off = run(&v).config;
-    assert!(off.get("tun").is_none());
+    assert_eq!(
+        off["tun"],
+        json!({"enable": false, "follow-system-routes": true})
+    );
     v["runtime"]
         .as_object_mut()
         .expect("runtime")
         .remove("outbound");
-    v["runtime"].as_object_mut().expect("runtime").remove("vpn");
     assert_eq!(run(&v).config, off);
 }

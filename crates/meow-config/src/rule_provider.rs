@@ -1364,6 +1364,14 @@ fn fetch_http_blocking_with_cache(
     }
 
     if crate::is_offline_validate() {
+        // A cache that is there and cannot be read as rules is what the
+        // check was asked to find: said, not taken for "not downloaded yet"
+        // (a running core heals it with the next download).
+        if let (true, Some(path)) = (strict, cache_path.filter(|p| p.is_file())) {
+            let bytes = read_provider_file(path)?;
+            parse_bytes_to_ruleset_with_format(&bytes, behavior, format, ctx, strict)
+                .map_err(|e| CandidatePayloadError(format!("cached payload: {e}")))?;
+        }
         anyhow::bail!("offline validation: no usable cached payload for rule provider");
     }
 

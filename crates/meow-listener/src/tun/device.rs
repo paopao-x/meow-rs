@@ -82,7 +82,7 @@ async fn device_to_stack(
     let mut buf = vec![0u8; PACKET_BUF];
     loop {
         let pkt = tokio::select! {
-            n = end.device.device.recv(&mut buf) => {
+            n = end.device.adapter.device.recv(&mut buf) => {
                 let n = n?;
                 if n == 0 {
                     continue;
@@ -91,7 +91,7 @@ async fn device_to_stack(
                     Verdict::Pass => buf[..n].to_vec(),
                     Verdict::Hold => continue,
                     Verdict::Reply(reply) => {
-                        end.device.device.send(&reply).await?;
+                        end.device.adapter.device.send(&reply).await?;
                         continue;
                     }
                 }
@@ -99,7 +99,7 @@ async fn device_to_stack(
             Some(out) = gate_out.recv() => match out {
                 GateOut::ToStack(pkt) => pkt,
                 GateOut::ToDevice(reply) => {
-                    end.device.device.send(&reply).await?;
+                    end.device.adapter.device.send(&reply).await?;
                     continue;
                 }
             },
@@ -116,7 +116,7 @@ async fn stack_to_device(
     mut end: PumpEnd<Arc<TunDevice>, SplitStream<NetStack>>,
 ) -> io::Result<()> {
     while let Some(pkt) = end.half.next().await {
-        end.device.device.send(&pkt?).await?;
+        end.device.adapter.device.send(&pkt?).await?;
     }
     Err(io::Error::other("netstack egress closed"))
 }

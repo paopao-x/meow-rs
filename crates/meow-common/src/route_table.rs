@@ -376,6 +376,11 @@ pub fn route_table() -> Arc<RouteTable> {
     TABLE.read().clone().unwrap_or_default()
 }
 
+/// Set (to anything) by whoever starts the core with the rights a TUN needs:
+/// the adapter is then made as the core starts, before TUN is first turned
+/// on.
+pub const TUN_STANDBY_ENV: &str = "PAOPAO_TUN_STANDBY";
+
 static OWN_TUNS: RwLock<Vec<(u64, Arc<str>)>> = RwLock::new(Vec::new());
 static NEXT_OWN_TUN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -673,6 +678,26 @@ pub fn vpn_dns_for(domain: &str) -> Option<VpnDns> {
     )
 }
 
+/// PaoPao: the DNS of another VPN that names no domains of its own (AnyLink
+/// pushes servers only): the system asks it for *every* name, so it may own
+/// any. `suffix` is empty.
+pub fn catch_all_vpn_dns() -> Option<VpnDns> {
+    let detected = IFACE_DNS.read().clone()?;
+    if !crate::outbound_iface::follows_system_routes() {
+        return None;
+    }
+    detected
+        .iter()
+        .find(|d| {
+            d.kind == RouteIfaceKind::OtherVpn && !d.servers.is_empty() && d.domains.is_empty()
+        })
+        .map(|d| VpnDns {
+            iface: Some(d.iface.clone()),
+            servers: d.servers.clone(),
+            suffix: String::new(),
+        })
+}
+
 /// A process found holding another VPN's tunnel device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VpnClientProc {
@@ -721,8 +746,13 @@ fn is_detected_client(pid: u32, path: &str) -> bool {
     })
 }
 
-/// Whether `host` is (under) one of the hand-entered VPN server names.
+/// Whether `host` is another VPN's server: (under) one of the hand-entered
+/// names, or learned ([`crate::vpn_gateway`]).
 pub fn is_vpn_gateway_domain(host: &str) -> bool {
+    crate::vpn_gateway::is_learned(host) || is_manual_gateway_domain(host)
+}
+
+fn is_manual_gateway_domain(host: &str) -> bool {
     let slot = MANUAL.read();
     let Some((_, manual)) = slot.as_ref().filter(|(_, m)| !m.gateway_domains.is_empty()) else {
         return false;
