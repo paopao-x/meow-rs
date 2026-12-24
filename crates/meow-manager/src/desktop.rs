@@ -613,18 +613,22 @@ impl Core for DesktopCore {
                 return None;
             }
         }
-        // Put back before the adapter goes: names keep resolving.
-        if !on && !capture(false) {
-            return None;
-        }
-        let taken = put_input(api, input, true);
+        // Both at once: each takes about a second on macOS. The servers the
+        // system is pointed at are public ones, so names resolve whichever
+        // is done first.
+        let (taken, captured) = std::thread::scope(|scope| {
+            let captured = scope.spawn(|| capture(on));
+            let taken = put_input(api, input, true);
+            (taken, captured.join().unwrap_or(false))
+        });
         match taken {
             Ok(()) => {
+                // Not put back: once more, the record of it is kept.
+                if !captured && (on || !capture(false)) {
+                    tracing::warn!("the system DNS is as it was before 虚拟网卡 was switched");
+                }
                 if on {
                     self.dns_cache_pending = true;
-                    if !capture(true) {
-                        tracing::warn!("the system DNS is as it was with 虚拟网卡 on");
-                    }
                 } else if std::mem::take(&mut self.dns_cache_pending) {
                     crate::dns_cache::flush_after_capture();
                 }
@@ -633,9 +637,7 @@ impl Core for DesktopCore {
             // A core without this API: a start.
             Err(Put::Absent) => None,
             Err(Put::Refused(why)) => {
-                if !on {
-                    capture(true);
-                }
+                capture(!on);
                 if let Err(e) = put_input(api, was, false) {
                     tracing::warn!("the core's input is not as before: {e:?}");
                 }

@@ -709,7 +709,14 @@ impl Manager {
         {
             None => Ok(false),
             Some(Ok(())) => {
-                self.follow_proxy();
+                // Its port and switch are as they were: set again for every
+                // network service it would only take another second.
+                let port = Self::port_in(&config);
+                if self.proxy_on != self.saved.system_proxy
+                    || Self::port_in(&self.config()) != port
+                {
+                    self.follow_proxy();
+                }
                 self.save();
                 Ok(true)
             }
@@ -1456,8 +1463,9 @@ pub(crate) mod tests {
             r#"{"settings":{"tun":false}}"#,
         )
         .unwrap();
-        m.start(Some(run.clone()), Some(false)).unwrap();
+        m.start(Some(run.clone()), Some(true)).unwrap();
         rig.core.take();
+        assert_eq!(rig.proxy.take(), ["proxy on 7890"]);
         let tun = |on| Patch {
             tun: Some(on),
             ..Patch::default()
@@ -1469,6 +1477,8 @@ pub(crate) mod tests {
             [r#"switch true 127.0.0.1:9090 {"settings":{"tun":true}}"#]
         );
         assert!(rig.build.take().is_empty());
+        // The system proxy is as it was: not set again.
+        assert!(rig.proxy.take().is_empty());
         assert_eq!(m.saved().run.as_ref(), Some(&run));
         // Refused: said, the core left running, no start behind it.
         *rig.live.lock().unwrap() = Some(Err("tun: denied".into()));
