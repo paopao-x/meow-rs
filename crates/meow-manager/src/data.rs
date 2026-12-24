@@ -216,6 +216,9 @@ fn move_dir(from: &Path, to: &Path) -> Result<(), String> {
     let mut staged = to.as_os_str().to_owned();
     staged.push(format!(".moving-{}", std::process::id()));
     let staged = PathBuf::from(staged);
+    if shared && rename_entries(from, &staged, to) {
+        return Ok(());
+    }
     let copied = copy_dir(from, &staged, shared)
         .and_then(|()| std::fs::rename(&staged, to).map_err(|e| format!("{}: {e}", to.display())));
     if let Err(e) = copied {
@@ -236,6 +239,52 @@ fn move_dir(from: &Path, to: &Path) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(from);
     }
     Ok(())
+}
+
+/// This app's entries of the shared `from` renamed into `staged`, and that to
+/// `to`: nothing is read, so what only root may read (the macOS service's
+/// `core-service/checkin`) moves too. False with everything put back when one
+/// cannot be renamed (another volume, a file in use).
+fn rename_entries(from: &Path, staged: &Path, to: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return false;
+    };
+    let names: Vec<_> = entries
+        .flatten()
+        .map(|e| e.file_name())
+        .filter(|name| !is_others(name))
+        .collect();
+    if std::fs::create_dir_all(staged).is_err() {
+        return false;
+    }
+    let mut moved = Vec::new();
+    let mut whole = true;
+    for name in names {
+        if std::fs::rename(from.join(&name), staged.join(&name)).is_err() {
+            // Gone: another process starting now took it.
+            if from.join(&name).symlink_metadata().is_err() {
+                continue;
+            }
+            whole = false;
+            break;
+        }
+        moved.push(name);
+    }
+    if whole && std::fs::rename(staged, to).is_ok() {
+        return true;
+    }
+    // Another process's `to` is there already: what this one holds joins it.
+    let join = whole && to.is_dir();
+    for name in &moved {
+        let place = if join && to.join(name).symlink_metadata().is_err() {
+            to.join(name)
+        } else {
+            from.join(name)
+        };
+        let _ = std::fs::rename(staged.join(name), place);
+    }
+    let _ = std::fs::remove_dir(staged);
+    join
 }
 
 fn has_others(dir: &Path) -> bool {
@@ -523,6 +572,27 @@ mod tests {
             assert_eq!(resolve_with(&e, None, never).moved_from, None);
             let _ = std::fs::remove_dir_all(&home);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_only_root_can_read_moves_too() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = scratch("root-only");
+        let old = home.join("Library/Application Support/PaoPao");
+        let locked = old.join("core-service/checkin");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(old.join("proxy.json"), "{}").unwrap();
+        std::fs::write(old.join("host.json"), "{}").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = resolve_with(&env("macos", &home), None, never);
+        assert_eq!(r.problem, None);
+        assert_eq!(r.dir, old.join("proxy"));
+        let locked = r.dir.join("core-service/checkin");
+        assert!(locked.symlink_metadata().is_ok());
+        assert!(r.dir.join("proxy.json").is_file() && old.join("host.json").is_file());
+        assert!(!old.join("proxy.json").exists() && !old.join("core-service").exists());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
