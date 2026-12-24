@@ -145,9 +145,7 @@ fn first_user(
 ) -> Option<(u32, u32)> {
     match file {
         Some((uid, _)) if uid != 0 => file,
-        _ => above
-            .find_map(|o| o.filter(|(uid, _)| *uid != 0))
-            .or(file),
+        _ => above.find_map(|o| o.filter(|(uid, _)| *uid != 0)).or(file),
     }
 }
 
@@ -719,7 +717,10 @@ mod tests {
         assert_eq!(first_user(root, [root, user].into_iter()), user);
         assert_eq!(first_user(None, [None, user].into_iter()), user);
         // Another user's file stays theirs; all of it root's stays root's.
-        assert_eq!(first_user(Some((502, 20)), [user].into_iter()), Some((502, 20)));
+        assert_eq!(
+            first_user(Some((502, 20)), [user].into_iter()),
+            Some((502, 20))
+        );
         assert_eq!(first_user(root, [root].into_iter()), root);
         assert_eq!(first_user(None, [root].into_iter()), None);
     }
