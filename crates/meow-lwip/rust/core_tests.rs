@@ -378,3 +378,31 @@ async fn ipv6_tcp_and_udp_flows_keep_their_addresses() {
         .expect("core teardown timed out")
         .expect("core dropped its done signal");
 }
+
+/// The app's core restarts in the same process (a mode switched, a setting
+/// changed): its runtime is dropped without the stack being closed first.
+/// Each one must give its control blocks back, or the fifth start finds no
+/// UDP block left.
+#[test]
+fn a_runtime_dropped_with_the_stack_running_leaves_nothing_behind() {
+    let _serial = STACK_LOCK.blocking_lock();
+    for round in 0..12 {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut done = rt.block_on(async {
+            let (stack, listener, udp) = NetStack::new().unwrap();
+            let done = stack.core_done();
+            tokio::spawn(async move {
+                let _held = (stack, listener, udp);
+                std::future::pending::<()>().await;
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            done
+        });
+        drop(rt);
+        assert!(*done.borrow_and_update(), "round {round}: not torn down");
+    }
+}

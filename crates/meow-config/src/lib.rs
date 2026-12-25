@@ -3810,6 +3810,29 @@ pub fn resource_cache_dir_for_config_path(path: &str) -> PathBuf {
     resource_cache_dir_for_config_path_with_home(path, meow_common::meow_home_dir())
 }
 
+static CACHE_IN_HOME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For a core inside an app (Android / iOS): its config comes from the app
+/// as text, and the home directory it is given is its own to keep downloads
+/// in. Without this every start would fetch the site lists again, and with
+/// no working node there would be none at all.
+pub fn keep_downloads_in_home() {
+    CACHE_IN_HOME.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The directory providers keep their downloads in: the config file's
+/// ([`resource_cache_dir_for_config_path`]); a config given as text has
+/// none, except inside an app ([`keep_downloads_in_home`]).
+pub fn resource_cache_dir(config_path: Option<&str>) -> Option<PathBuf> {
+    match config_path.filter(|p| !p.is_empty()) {
+        Some(path) => Some(resource_cache_dir_for_config_path(path)),
+        None => CACHE_IN_HOME
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(meow_common::meow_home_dir)
+            .flatten(),
+    }
+}
+
 fn resource_cache_dir_for_config_path_with_home(path: &str, home_dir: Option<PathBuf>) -> PathBuf {
     if let Some(dir) = home_dir {
         return dir;
@@ -6198,6 +6221,14 @@ rule-providers:
     fn provider_cache_dir_uses_config_parent_without_home_override() {
         let got = super::resource_cache_dir_for_config_path_with_home("/tmp/cfg/config.yaml", None);
         assert_eq!(got, PathBuf::from("/tmp/cfg"));
+    }
+
+    #[test]
+    fn a_config_given_as_text_keeps_nothing_unless_inside_an_app() {
+        // `keep_downloads_in_home` is for the app's process only.
+        assert_eq!(super::resource_cache_dir(None), None);
+        assert_eq!(super::resource_cache_dir(Some("")), None);
+        assert!(super::resource_cache_dir(Some("/tmp/cfg/config.yaml")).is_some());
     }
 
     #[test]

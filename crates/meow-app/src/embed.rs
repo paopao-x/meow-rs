@@ -70,6 +70,7 @@ pub fn run(home: &str, config_yaml: &str, fd: i32) -> anyhow::Result<()> {
         c.live += 1;
         c.newest
     };
+    meow_config::keep_downloads_in_home();
     let result = run_application(
         args,
         &LogTarget::Console,

@@ -677,7 +677,8 @@ fn run_application_inner(
 
         let mut config = if args.config_string.is_some() {
             early_binding = preinstall_global_route_binding(&raw);
-            let config = meow_config::build_config(raw, None)
+            let cache_dir = meow_config::resource_cache_dir(None);
+            let config = meow_config::build_config(raw, cache_dir.as_deref())
                 .await
                 .map_err(|e| anyhow::anyhow!("--config-string: {e}"))?;
             info!("Config loaded from --config-string");
@@ -1491,12 +1492,9 @@ async fn run(
         let dns_server = Arc::clone(&dns_server_handle);
         // Rebuild context mirrors startup: a `--config-string` run had no
         // backing file, so provider `path:`/fakeip resolution must see the
-        // same `cache_dir: None` here (issue #717). Geodata download
+        // same `cache_dir` here (issue #717). Geodata download
         // targets resolve under the `-d`/XDG home independently.
-        let cache_dir = config_path
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .map(meow_config::resource_cache_dir_for_config_path);
+        let cache_dir = meow_config::resource_cache_dir(config_path.as_deref());
         tokio::spawn(async move {
             meow_app::geodata_fetch::run_on_startup(
                 geodata,
@@ -1521,10 +1519,7 @@ async fn run(
         let proxy_providers = Arc::clone(&proxy_providers);
         let dns_server = Arc::clone(&dns_server_handle);
         // Same rebuild context as the startup fetch above (issue #717).
-        let cache_dir = config_path
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .map(meow_config::resource_cache_dir_for_config_path);
+        let cache_dir = meow_config::resource_cache_dir(config_path.as_deref());
         let commits = config_commits.subscribe();
         let initial = config.geodata.background_fetch;
         tokio::spawn(async move {
@@ -1553,12 +1548,9 @@ async fn run(
         let dns_server = Arc::clone(&dns_server_handle);
         // Rebuild context mirrors startup: a `--config-string` run had no
         // backing file, so provider `path:`/fakeip resolution must see the
-        // same `cache_dir: None` here (issue #717). Geodata download
+        // same `cache_dir` here (issue #717). Geodata download
         // targets resolve under the `-d`/XDG home independently.
-        let cache_dir = config_path
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .map(meow_config::resource_cache_dir_for_config_path);
+        let cache_dir = meow_config::resource_cache_dir(config_path.as_deref());
         tokio::spawn(async move {
             meow_app::geodata_fetch::auto_update_loop(
                 geodata,

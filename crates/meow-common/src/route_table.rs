@@ -503,6 +503,30 @@ pub fn publish_iface_dns(list: Vec<IfaceDns>) -> bool {
     true
 }
 
+/// The network a phone uses, as its system told the host app (phones give an
+/// app no routing table or resolver file to read): direct names are asked at
+/// its `servers`. Link-local servers need a scope we do not have: left out.
+/// Every call is a new network, so answers of the one before are dropped.
+pub fn publish_host_network(iface: &str, servers: &[IpAddr]) {
+    let servers: Vec<IpAddr> = servers
+        .iter()
+        .copied()
+        .filter(|ip| !matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()))
+        .collect();
+    let list = if iface.is_empty() || servers.is_empty() {
+        Vec::new()
+    } else {
+        vec![IfaceDns {
+            iface: iface.to_owned(),
+            kind: RouteIfaceKind::Physical,
+            servers,
+            domains: Vec::new(),
+        }]
+    };
+    *TABLE.write() = Some(Arc::new(RouteTable::default()));
+    publish_iface_dns(list);
+}
+
 /// Per-interface DNS as last published; empty when none was.
 pub fn iface_dns() -> Arc<Vec<IfaceDns>> {
     IFACE_DNS.read().clone().unwrap_or_default()

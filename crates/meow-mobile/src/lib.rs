@@ -304,6 +304,23 @@ mod android {
         }
     }
 
+    /// The network in use and its DNS servers (comma separated), from
+    /// `LinkProperties`: at start and whenever the network changes.
+    #[no_mangle]
+    pub extern "system" fn Java_app_paopao_proxy_MeowCore_network<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        iface: JString<'l>,
+        servers: JString<'l>,
+    ) {
+        let iface = text(&mut env, &iface);
+        let servers: Vec<std::net::IpAddr> = text(&mut env, &servers)
+            .split(',')
+            .filter_map(|s| s.split('%').next()?.trim().parse().ok())
+            .collect();
+        meow_common::route_table::publish_host_network(&iface, &servers);
+    }
+
     #[no_mangle]
     pub extern "system" fn Java_app_paopao_proxy_MeowCore_stop<'l>(
         _env: JNIEnv<'l>,

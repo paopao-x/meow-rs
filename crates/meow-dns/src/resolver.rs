@@ -1272,7 +1272,15 @@ impl Resolver {
             resolver.main = servers
                 .iter()
                 .map(|ip| {
-                    Arc::new(DnsClient::udp(SocketAddr::new(*ip, 53)).with_interface(&target.iface))
+                    let client = DnsClient::udp(SocketAddr::new(*ip, 53));
+                    // A phone's system keeps our sockets out of the VPN
+                    // (`protect`) and refuses to let an app pick the
+                    // interface.
+                    Arc::new(if cfg!(any(target_os = "android", target_os = "ios")) {
+                        client
+                    } else {
+                        client.with_interface(&target.iface)
+                    })
                 })
                 .collect();
             tracing::info!(
@@ -4655,6 +4663,32 @@ mod tests {
             dials.load(Ordering::SeqCst) > first,
             "a new network asks again"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_names_use_the_dns_servers_the_phone_tells() {
+        use meow_common::route_table::{clear_iface_dns, clear_route_table, publish_host_network};
+        let _network = NETWORK_SNAPSHOT.lock().await;
+        let (mut resolver, _) = emfile_resolver_gated(None);
+        resolver.set_direct_system_dns(true);
+        assert!(resolver.direct_dns_view(None).is_err(), "nobody told us");
+
+        let router: IpAddr = "192.0.2.1".parse().unwrap();
+        let link_local: IpAddr = "fe80::1".parse().unwrap();
+        publish_host_network("wlan0", &[link_local, router]);
+        let first = resolver.direct_dns_view(None).unwrap();
+        assert_eq!(first.main.len(), 1, "no scope for the link-local one");
+        assert!(Arc::ptr_eq(
+            &first,
+            &resolver.direct_dns_view(None).unwrap()
+        ));
+
+        // Another Wi-Fi with the same router address: its own answers.
+        publish_host_network("wlan0", &[router]);
+        let second = resolver.direct_dns_view(None).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        clear_iface_dns();
+        clear_route_table();
     }
 
     #[test]

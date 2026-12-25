@@ -65,10 +65,7 @@ pub async fn run_loop(
     // (issue #429 follow-up). A `--config-string` run has no backing file —
     // `None` reproduces startup's strictness instead of inventing a root
     // (issue #717).
-    let cache_dir = config_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .map(meow_config::resource_cache_dir_for_config_path);
+    let cache_dir = meow_config::resource_cache_dir(config_path.as_deref());
     let weak = tunnel.weak_inner();
     drop(tunnel);
     loop {

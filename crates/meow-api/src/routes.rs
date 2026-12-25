@@ -1536,11 +1536,7 @@ async fn apply_raw_to_tunnel(
     // follow-up). A `--config-string` run has no backing file and gets the
     // same `None` startup used — reloads cannot admit paths startup would
     // have rejected (issue #717).
-    let cache_dir = state
-        .config_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .map(meow_config::resource_cache_dir_for_config_path);
+    let cache_dir = meow_config::resource_cache_dir(state.config_path.as_deref());
     // Share the tunnel's resolver slot so the rebuilt map's DIRECT adapter
     // tracks later `set_resolver` swaps (issue #514).
     let resolver_slot = state.tunnel.resolver_slot();
@@ -1864,9 +1860,7 @@ pub async fn reconcile_dns_config(
     if unchanged {
         return Ok(None);
     }
-    let cache_dir = config_path
-        .filter(|p| !p.is_empty())
-        .map(meow_config::resource_cache_dir_for_config_path);
+    let cache_dir = meow_config::resource_cache_dir(config_path);
     meow_config::parse_dns_from_raw(
         candidate,
         cache_dir.as_deref(),
@@ -3417,11 +3411,7 @@ async fn apply_configs(
         .iter()
         .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
         .collect();
-    let cache_dir = state
-        .config_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .map(meow_config::resource_cache_dir_for_config_path);
+    let cache_dir = meow_config::resource_cache_dir(state.config_path.as_deref());
     // When the strict rebuild fails and `force` retries leniently, the
     // DNS reconcile below must parse with the SAME effective strictness —
     // a `#name` reference to a proxy the lenient build dropped is a hard

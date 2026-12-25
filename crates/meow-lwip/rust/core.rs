@@ -482,6 +482,10 @@ impl LwipCore {
         // TCP listener pcb.
         let (listener_pcb, listener_ctx) = unsafe {
             let mut tpcb = tcp_new();
+            if tpcb.is_null() {
+                error!("no TCP control block left");
+                return Err(crate::Error::LwIP(err_enum_t_ERR_MEM as err_t));
+            }
             let err = tcp_bind(tpcb, &ip_addr_any_type, 0);
             if err != err_enum_t_ERR_OK as err_t {
                 error!("bind TCP failed: {}", err);
@@ -510,9 +514,21 @@ impl LwipCore {
         // UDP pcb.
         let (udp_pcb, udp_arg, udp_local_addr) = unsafe {
             let pcb = udp_new();
-            let err = udp_bind(pcb, &ip_addr_any_type, 0);
+            // lwIP aborts the process when asked to bind a null block.
+            let err = if pcb.is_null() {
+                err_enum_t_ERR_MEM as err_t
+            } else {
+                udp_bind(pcb, &ip_addr_any_type, 0)
+            };
             if err != err_enum_t_ERR_OK as err_t {
                 error!("bind UDP failed: {}", err);
+                let listener = listener_pcb as *mut tcp_pcb;
+                tcp_arg(listener, std::ptr::null_mut());
+                tcp_accept(listener, None);
+                tcp_close(listener);
+                drop(Box::from_raw(listener_ctx as *mut ListenerCtx));
+                OUTPUT_PTR = 0;
+                drop(Box::from_raw(output_ctx as *mut OutputCtx));
                 return Err(crate::Error::LwIP(err));
             }
             let arg = Box::into_raw(Box::new(udp_in_tx));
@@ -859,6 +875,17 @@ impl LwipCore {
         }
         self.output_ctx = 0;
         let _ = self.done_tx.send(true);
+    }
+}
+
+/// A core inside an app is restarted by dropping its runtime, which drops
+/// [`LwipCore::run`] wherever it waits: its control blocks (lwIP has four for
+/// UDP) are given back here, before `done_tx` goes.
+impl Drop for LwipCore {
+    fn drop(&mut self) {
+        if self.output_ctx != 0 {
+            self.teardown();
+        }
     }
 }
 

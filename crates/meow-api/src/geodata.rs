@@ -135,11 +135,7 @@ pub async fn update(
             .map_err(|_| "invalid data configuration")?;
         let mut report = refresh_targets(&geo, &raw, &state.tunnel, request.id.as_deref()).await;
         if !report.updated.is_empty() {
-            let cache_dir = state
-                .config_path
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(meow_config::resource_cache_dir_for_config_path);
+            let cache_dir = meow_config::resource_cache_dir(state.config_path.as_deref());
             if !reload_rules_with_new_data(
                 &state.tunnel,
                 &state.raw_config,
