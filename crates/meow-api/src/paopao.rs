@@ -138,9 +138,15 @@ const CHUNK: usize = 32 * 1024;
 /// What is kept of a failed child's stderr.
 const STDERR_KEEP: usize = 2048;
 
-/// Runs `<program> <prefix…> paopao <op>` children, [`SLOTS`] at a time.
+/// An operation done in this process: `(op, input)` → its answer (JSON)
+/// and exit code.
+pub type Inside = fn(&str, &str) -> (Vec<u8>, i32);
+
+/// Runs `<program> <prefix…> paopao <op>` children, [`SLOTS`] at a time —
+/// or, inside an app ([`Self::in_process`]), the operations themselves.
 pub struct Runner {
     program: PathBuf,
+    inside: Option<Inside>,
     prefix: Vec<OsString>,
     slots: Arc<Semaphore>,
     max_output: usize,
@@ -191,6 +197,7 @@ impl Runner {
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
+            inside: None,
             prefix: Vec::new(),
             slots: Arc::new(Semaphore::new(SLOTS)),
             max_output: MAX_OUTPUT,
@@ -213,6 +220,21 @@ impl Runner {
         std::env::current_exe().ok().map(Self::new)
     }
 
+    /// No children: a core inside an app has no program to run. For what is
+    /// asked of it only (a config rebuilt and run in place); the jobs a
+    /// core keeps on its own ([`Service::can_run`]) stay the app's.
+    pub fn in_process(inside: Inside) -> Self {
+        Self {
+            inside: Some(inside),
+            ..Self::new("")
+        }
+    }
+
+    /// [`Self::in_process`].
+    pub fn is_in_process(&self) -> bool {
+        self.inside.is_some()
+    }
+
     /// Arguments before `paopao <op>` (tests run a shell).
     pub fn with_prefix(mut self, prefix: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
         self.prefix = prefix.into_iter().map(Into::into).collect();
@@ -229,6 +251,7 @@ impl Runner {
     pub(super) fn for_file_owner(&self, uid: u32, gid: u32) -> Self {
         Self {
             program: self.program.clone(),
+            inside: self.inside,
             prefix: self.prefix.clone(),
             slots: Arc::clone(&self.slots),
             max_output: self.max_output,
@@ -269,6 +292,25 @@ impl Runner {
         limit: Duration,
     ) -> Result<Output, RunError> {
         let deadline = Instant::now() + limit;
+        if let Some(inside) = self.inside {
+            let op = op.to_owned();
+            // It cannot be stopped half way: its slot is free again when it
+            // ends, not when nobody waits any more.
+            let job = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                std::str::from_utf8(&input).map(|input| inside(&op, input))
+            });
+            let (body, code) = match timeout_at(deadline, job).await {
+                Err(_) => return Err(RunError::Timeout),
+                Ok(Err(e)) => return Err(RunError::Failed(e.to_string())),
+                Ok(Ok(Err(_))) => return Err(RunError::Failed("input is not UTF-8".into())),
+                Ok(Ok(Ok(answer))) => answer,
+            };
+            if body.len() > self.max_output {
+                return Err(RunError::TooLarge);
+            }
+            return Ok(Output::Whole { code, body });
+        }
         let mut command = tokio::process::Command::new(&self.program);
         command
             .args(&self.prefix)
@@ -1041,6 +1083,23 @@ mod tests {
         assert!(matches!(out, Output::Stream(_)));
         let (_, body) = collect(out).await.unwrap();
         assert_eq!(body.len(), 300_000);
+    }
+
+    #[tokio::test]
+    async fn inside_an_app_the_operation_runs_here_and_no_jobs_of_its_own() {
+        fn inside(op: &str, input: &str) -> (Vec<u8>, i32) {
+            (format!("{op}:{input}").into_bytes(), EXIT_OK)
+        }
+        let r = Runner::in_process(inside);
+        match r.run("build", Bytes::from("x"), WORK_TIMEOUT).await {
+            Ok(Output::Whole { code, body }) => {
+                assert_eq!((code, body.as_slice()), (EXIT_OK, b"build:x".as_slice()));
+            }
+            _ => panic!("expected an answer"),
+        }
+        let s = service(Some(Arc::new(r)), RawConfig::default());
+        assert!(!s.can_run());
+        assert!(matches!(s.apply().await, Ok(r) if !r.reloaded));
     }
 
     #[tokio::test]

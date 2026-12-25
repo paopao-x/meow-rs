@@ -67,7 +67,12 @@ mod site_tests {
     }
 }
 
-/// Starts the core on its own thread; the error when it fails at once.
+/// How long [`start`] waits for the core to be ready. A slower one goes on
+/// starting; the app then asks its API.
+const READY_WITHIN: Duration = Duration::from_secs(15);
+
+/// Starts the core on its own thread and returns once it is ready; the
+/// error when it ends before that (a bad config).
 pub fn start(home: String, config: String, fd: i32) -> Option<String> {
     if meow_app::embed::running() {
         meow_app::embed::stop();
@@ -83,17 +88,19 @@ pub fn start(home: String, config: String, fd: i32) -> Option<String> {
     let spawned = std::thread::Builder::new()
         .name("meow-core".into())
         .spawn(move || {
-            let r = meow_app::embed::run(&home, &config, fd);
-            let _ = tx.send(r);
+            let up = tx.clone();
+            let r = meow_app::embed::run(&home, &config, fd, move || {
+                let _ = up.send(None);
+            });
+            let _ = tx.send(Some(r));
         });
     if let Err(e) = spawned {
         return Some(format!("core thread: {e}"));
     }
-    // A bad config ends the run at once; a healthy core keeps running.
-    match rx.recv_timeout(Duration::from_millis(1500)) {
-        Ok(Err(e)) => Some(format!("{e:#}")),
-        Ok(Ok(())) => Some("the core stopped right away".into()),
-        Err(_) => None,
+    match rx.recv_timeout(READY_WITHIN) {
+        Ok(None) | Err(_) => None,
+        Ok(Some(Err(e))) => Some(format!("{e:#}")),
+        Ok(Some(Ok(()))) => Some("the core stopped right away".into()),
     }
 }
 

@@ -24,7 +24,7 @@ impl CoreHost for EmbeddedCore {
         std::thread::Builder::new()
             .name("meow-core".into())
             .spawn(move || {
-                let r = crate::embed::run(&home, &config, tun_fd);
+                let r = crate::embed::run(&home, &config, tun_fd, || {});
                 let _ = tx.send(r);
             })?;
         // A bad config ends the run at once; a healthy core keeps running.

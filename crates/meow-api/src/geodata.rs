@@ -772,6 +772,9 @@ pub async fn auto_update_loop(
     let weak = tunnel.weak_inner();
     drop(tunnel);
     let mut geo = geo;
+    // The files are as old as they are, not as this start: a core started
+    // again every few hours (a phone's) still updates them.
+    let mut credit = files_age(&geo);
     loop {
         // A reload may change the source, exit, interval or enabled flag.
         // Wake at most once a minute to observe it without a busy poll.
@@ -786,7 +789,8 @@ pub async fn auto_update_loop(
                 geo = current;
             }
             if geo.auto_update
-                && since.elapsed().as_secs() >= geo.auto_update_interval as u64 * 3600
+                && since.elapsed().saturating_add(credit).as_secs()
+                    >= geo.auto_update_interval as u64 * 3600
             {
                 break;
             }
@@ -797,6 +801,7 @@ pub async fn auto_update_loop(
             return;
         };
         let tunnel = Tunnel::from_inner(inner);
+        let interval = std::time::Duration::from_secs(geo.auto_update_interval as u64 * 3600);
 
         let asn_target = geo
             .asn_path
@@ -806,7 +811,7 @@ pub async fn auto_update_loop(
             .geosite_path
             .clone()
             .unwrap_or_else(meow_config::default_geosite_path);
-        auto_update_tick(
+        let updated = auto_update_tick(
             &geo,
             &tunnel,
             &raw_config,
@@ -818,7 +823,24 @@ pub async fn auto_update_loop(
             &geosite_target,
         )
         .await;
+        // Nothing arrived (offline then): again in an hour.
+        credit = if updated {
+            std::time::Duration::ZERO
+        } else {
+            interval.saturating_sub(std::time::Duration::from_secs(3600))
+        };
     }
+}
+
+/// How long ago the oldest geodata file here was written; zero without one
+/// (a missing file is [`run_on_startup`]'s).
+fn files_age(geo: &GeoDataConfig) -> std::time::Duration {
+    compute_targets(geo)
+        .into_iter()
+        .filter_map(|t| std::fs::metadata(&t.path).ok()?.modified().ok())
+        .filter_map(|t| t.elapsed().ok())
+        .max()
+        .unwrap_or_default()
 }
 
 /// One auto-update round: download all DBs (each failure is logged and
@@ -837,7 +859,7 @@ async fn auto_update_tick(
     cache_dir: Option<&std::path::Path>,
     asn_target: &std::path::Path,
     geosite_target: &std::path::Path,
-) {
+) -> bool {
     let _memory = ReleaseTemporaryMemory;
     let mut geo = geo.clone();
     geo.asn_path = Some(asn_target.to_owned());
@@ -846,7 +868,7 @@ async fn auto_update_tick(
     let report = refresh_targets(&geo, &raw, tunnel, None).await;
     if report.updated.is_empty() {
         warn!("geodata auto-update: all downloads failed; rules not reloaded");
-        return;
+        return false;
     }
 
     // Serialize against config commits and rebuild from the raw
@@ -911,6 +933,7 @@ async fn auto_update_tick(
             );
         }
     }
+    true
 }
 
 #[cfg(test)]

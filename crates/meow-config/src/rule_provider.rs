@@ -85,6 +85,9 @@ const MAX_PROVIDER_BYTES: usize = 64 * 1024 * 1024;
 // A permit covers validation as well as download to bound expanded parser memory.
 static PROVIDER_FETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+/// The first refresh of data that is overdue at a start waits this long.
+const SETTLE_SECS: u64 = 60;
+
 /// A loaded rule-provider. Cheap to share via `Arc`; rule-set reads are
 /// protected by a short-held `RwLock` (just a pointer swap on write);
 /// refresh parse work runs on a blocking thread (ADR-0008 §7 sub-area 3).
@@ -236,6 +239,32 @@ impl RuleProvider {
     /// (`self.ctx`): geo-dependent entries resolve against the same geo
     /// databases the initial load saw. Refresh callers therefore cannot
     /// accidentally pass a different (e.g. empty) context.
+    /// What was loaded is as old as its cache file, not as this start: the
+    /// next refresh counts from there.
+    fn dated_by_cache(&self) {
+        let written = self
+            .cache_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        if let Some(t) = written.filter(|&t| t > 0 && t < self.updated_at_secs()) {
+            self.updated_at
+                .store(t as meow_common::atomic::Uint, Ordering::Relaxed);
+        }
+    }
+
+    /// Seconds until the next refresh is due: the interval less the age of
+    /// what is loaded, at least [`SETTLE_SECS`] (a start has better to do).
+    pub(crate) fn due_in_secs(&self, interval: u64) -> u64 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
+        let age = now.saturating_sub(self.updated_at_secs());
+        interval.saturating_sub(age).max(SETTLE_SECS.min(interval))
+    }
+
     pub async fn refresh(&self) -> Result<()> {
         let result = self.refresh_inner().await;
         if result.is_err() {
@@ -492,14 +521,18 @@ fn read_payload_bytes(
                     .behavior
                     .parse::<RuleSetBehavior>()
                     .map_err(|e| anyhow!(e))?;
-                if parse_bytes_to_ruleset_with_format(
-                    &bytes,
-                    behavior,
-                    parse_explicit_format(cfg)?,
-                    &ParserContext::empty(),
-                    false,
-                )
-                .is_ok()
+                // Compiled sets are large and carry no geo lines to scan:
+                // the load parses them and falls back by itself, parsing
+                // them here too only doubles a phone's start.
+                if meow_rules::is_mrs_bytes(&bytes)
+                    || parse_bytes_to_ruleset_with_format(
+                        &bytes,
+                        behavior,
+                        parse_explicit_format(cfg)?,
+                        &ParserContext::empty(),
+                        false,
+                    )
+                    .is_ok()
                 {
                     return Ok(Some(bytes));
                 }
@@ -572,6 +605,7 @@ pub fn load_providers_prefetched(
     if raw_providers.is_empty() {
         return Ok(out);
     }
+    let mut jobs = Vec::with_capacity(raw_providers.len());
     for (name, cfg) in raw_providers {
         let download_proxy = if cfg.provider_type == "http" {
             match effective_download_proxy(cfg, default_proxy, lookup) {
@@ -590,17 +624,25 @@ pub fn load_providers_prefetched(
         } else {
             None
         };
-        let payload = prefetched.get(name).map(Vec::as_slice);
-        match load_one(
+        jobs.push((name, cfg, download_proxy, prefetched.get(name)));
+    }
+    // The largest first, so no thread is left with it at the end.
+    jobs.sort_by_key(|(.., payload)| std::cmp::Reverse(payload.map_or(0, Vec::len)));
+    let loaded = side_by_side(&jobs, |(name, cfg, download_proxy, payload)| {
+        load_one(
             name,
             cfg,
             cache_dir,
             ctx,
             download_proxy.as_ref(),
-            payload,
+            payload.map(Vec::as_slice),
             dialer_registry,
             strict,
-        ) {
+        )
+    });
+    for ((name, ..), result) in jobs.iter().zip(loaded) {
+        let name = *name;
+        match result {
             Ok(provider) => {
                 debug!(
                     "Loaded rule-provider '{}' ({}/{}): {} entries",
@@ -635,6 +677,39 @@ pub fn load_providers_prefetched(
         }
     }
     Ok(out)
+}
+
+/// `work` over `items` on a few threads (the caller's tracing dispatcher
+/// and runtime on each), the results in the items' order. One item or one
+/// core: right here.
+pub(crate) fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(4)
+        .min(items.len());
+    if threads < 2 {
+        return items.iter().map(work).collect();
+    }
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = parking_lot::Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let _entered = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                tracing::dispatcher::with_default(&dispatch, || loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let result = work(item);
+                    done.lock().push((i, result));
+                });
+            });
+        }
+    });
+    let mut done = done.into_inner();
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
 }
 
 /// Why a provider failed to load — the strict gate needs the failure
@@ -931,6 +1006,7 @@ fn load_http(
             });
         if let Some(rules) = rules {
             provider.swap_rules(rules);
+            provider.dated_by_cache();
             return Ok(provider);
         }
         provider.updated_at.store(0, Ordering::Relaxed);
@@ -965,10 +1041,14 @@ fn load_http(
         .map_err(LoadError::Payload)?;
     // Prefetch only acquires bytes. Persist after the load-time context has
     // validated them, never while an unvalidated candidate is being downloaded.
+    // A cache that holds just this stays as it is: its date is the data's.
     if let Some(path) = &cache_path {
-        write_cache(path, bytes);
+        if read_provider_file(path).ok().as_deref() != Some(bytes) {
+            write_cache(path, bytes);
+        }
     }
     provider.swap_rules(rules);
+    provider.dated_by_cache();
     Ok(provider)
 }
 

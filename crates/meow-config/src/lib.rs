@@ -3444,81 +3444,97 @@ fn build_parser_context_at_opts(
     // only outside `rules:` still gets binned into the indexes (issue #277).
     let lines = collect_geo_scan_lines(raw, provider_payloads);
 
-    let geoip_trigger = lines.iter().find(|l| line_references_geoip(l));
-    let geoip = match geoip_trigger {
-        Some(_) if (is_offline_validate() || tolerate_missing) && !geoip_path.exists() => {
-            if tolerate_missing {
-                warn!("GeoIP database not here yet; GEOIP rules match nothing until it arrives");
+    // Three files that have nothing to do with each other: read together.
+    let load_geoip = || -> Result<Option<Arc<_>>, anyhow::Error> {
+        let geoip_trigger = lines.iter().find(|l| line_references_geoip(l));
+        Ok(match geoip_trigger {
+            Some(_) if (is_offline_validate() || tolerate_missing) && !geoip_path.exists() => {
+                if tolerate_missing {
+                    warn!(
+                        "GeoIP database not here yet; GEOIP rules match nothing until it arrives"
+                    );
+                }
+                Some(Arc::new(meow_rules::country_index::CountryIndex::default()))
             }
-            Some(Arc::new(meow_rules::country_index::CountryIndex::default()))
-        }
-        Some(trigger) => {
-            let file = std::fs::File::open(geoip_path).map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to load GeoIP database at {} required by rule {}: {e}",
-                    geoip_path.display(),
-                    trigger.trim()
-                )
-            })?;
-            if file.metadata()?.len() > 64 * 1024 * 1024 {
-                anyhow::bail!("GeoIP database exceeds 64 MiB limit");
+            Some(trigger) => {
+                let file = std::fs::File::open(geoip_path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to load GeoIP database at {} required by rule {}: {e}",
+                        geoip_path.display(),
+                        trigger.trim()
+                    )
+                })?;
+                if file.metadata()?.len() > 64 * 1024 * 1024 {
+                    anyhow::bail!("GeoIP database exceeds 64 MiB limit");
+                }
+                // Updates atomically rename complete files; this mapping pins
+                // the old inode while an index is built and releases its pages
+                // immediately afterwards, without retaining a full byte buffer.
+                let mapped = unsafe { maxminddb::Mmap::map(&file) }.map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to load GeoIP database at {} required by rule {}: {e}",
+                        geoip_path.display(),
+                        trigger.trim()
+                    )
+                })?;
+                let allowed = collect_geoip_countries(&lines);
+                let index = meow_rules::country_index::CountryIndex::from_bytes(&mapped, &allowed)
+                    .map_err(|e| anyhow::anyhow!("failed to build GeoIP country index: {e}"))?;
+                drop(mapped);
+                Some(Arc::new(index))
             }
-            // Updates atomically rename complete files; this mapping pins
-            // the old inode while an index is built and releases its pages
-            // immediately afterwards, without retaining a full byte buffer.
-            let mapped = unsafe { maxminddb::Mmap::map(&file) }.map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to load GeoIP database at {} required by rule {}: {e}",
-                    geoip_path.display(),
-                    trigger.trim()
-                )
-            })?;
-            let allowed = collect_geoip_countries(&lines);
-            let index = meow_rules::country_index::CountryIndex::from_bytes(&mapped, &allowed)
-                .map_err(|e| anyhow::anyhow!("failed to build GeoIP country index: {e}"))?;
-            drop(mapped);
-            Some(Arc::new(index))
-        }
-        None => None,
+            None => None,
+        })
     };
-
-    let asn_trigger = lines.iter().find(|l| line_references_asn(l));
-    let asn = match asn_trigger {
-        Some(_) if (is_offline_validate() || tolerate_missing) && !asn_path.exists() => {
-            Some(Arc::new(meow_rules::asn_index::AsnIndex::default()))
-        }
-        Some(trigger) => {
-            let reader = load_mmdb_mmap(asn_path, "GeoLite2-ASN", trigger)?;
-            let allowed = collect_asn_numbers(&lines);
-            let index = meow_rules::asn_index::AsnIndex::build(&reader, &allowed)
-                .map_err(|e| anyhow::anyhow!("failed to build ASN index: {e}"))?;
-            drop(reader);
-            Some(Arc::new(index))
-        }
-        None => None,
+    let load_asn = || -> Result<Option<Arc<_>>, anyhow::Error> {
+        let asn_trigger = lines.iter().find(|l| line_references_asn(l));
+        Ok(match asn_trigger {
+            Some(_) if (is_offline_validate() || tolerate_missing) && !asn_path.exists() => {
+                Some(Arc::new(meow_rules::asn_index::AsnIndex::default()))
+            }
+            Some(trigger) => {
+                let reader = load_mmdb_mmap(asn_path, "GeoLite2-ASN", trigger)?;
+                let allowed = collect_asn_numbers(&lines);
+                let index = meow_rules::asn_index::AsnIndex::build(&reader, &allowed)
+                    .map_err(|e| anyhow::anyhow!("failed to build ASN index: {e}"))?;
+                drop(reader);
+                Some(Arc::new(index))
+            }
+            None => None,
+        })
     };
-
-    let geosite_trigger =
-        lines.iter().any(|l| line_references_geosite(l)) || dns_policy_uses_geosite(raw);
-    let geosite = if geosite_trigger {
-        let mut allowed = collect_geosite_categories(&lines);
-        allowed.extend(collect_dns_policy_geosite_categories(raw));
-        info!(
-            "Loading geosite database for {} referenced categories",
-            allowed.len()
-        );
-        let loaded = meow_rules::geosite::discover_and_load_at(
-            geosite_explicit,
-            geosite_candidates,
-            Some(&allowed),
-        );
-        if loaded.is_some() {
-            info!("Loaded geosite database");
+    let load_geosite = || {
+        let geosite_trigger =
+            lines.iter().any(|l| line_references_geosite(l)) || dns_policy_uses_geosite(raw);
+        if geosite_trigger {
+            let mut allowed = collect_geosite_categories(&lines);
+            allowed.extend(collect_dns_policy_geosite_categories(raw));
+            info!(
+                "Loading geosite database for {} referenced categories",
+                allowed.len()
+            );
+            let loaded = meow_rules::geosite::discover_and_load_at(
+                geosite_explicit,
+                geosite_candidates,
+                Some(&allowed),
+            );
+            if loaded.is_some() {
+                info!("Loaded geosite database");
+            }
+            loaded
+        } else {
+            None
         }
-        loaded
-    } else {
-        None
     };
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let (geoip, asn, geosite) = std::thread::scope(|scope| {
+        let geoip = scope.spawn(|| tracing::dispatcher::with_default(&dispatch, load_geoip));
+        let asn = scope.spawn(|| tracing::dispatcher::with_default(&dispatch, load_asn));
+        let geosite = load_geosite();
+        (geoip.join(), asn.join(), geosite)
+    });
+    let panicked = |_| anyhow::anyhow!("reading a geo database panicked");
+    let (geoip, asn) = (geoip.map_err(panicked)??, asn.map_err(panicked)??);
 
     Ok(meow_rules::ParserContext {
         geoip,
@@ -3549,7 +3565,7 @@ fn load_mmdb_mmap(
     // report an error instead of producing an empty matching index.
     let mapped = unsafe { maxminddb::Mmap::map(&file) }.map_err(|e| anyhow::anyhow!(e))?;
     if kind == "GeoLite2-ASN" {
-        meow_rules::geodata_format::validate_asn(&mapped).map_err(|e| {
+        meow_rules::geodata_format::is_asn_mmdb(&mapped).map_err(|e| {
             anyhow::anyhow!(
                 "Failed to load {kind} database at {} required by rule {}: {e}",
                 path.display(),

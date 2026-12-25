@@ -294,9 +294,10 @@ impl Service {
         &self.store
     }
 
-    /// Jobs can run here.
+    /// The core's own jobs (its schedule, exits, the network, the route
+    /// API) can run here: not inside an app, which does them itself.
     pub fn can_run(&self) -> bool {
-        self.runner.is_some()
+        self.runner.as_ref().is_some_and(|r| !r.is_in_process())
     }
 
     /// A job runs now.
@@ -884,7 +885,7 @@ impl Service {
     }
 
     /// What a config built here keeps of the running core (the apply
-    /// child's `keep`): its API and its `mixed-port`.
+    /// child's `keep`): its API, its `mixed-port` and a TUN handed over.
     fn own_runtime(&self) -> Value {
         let mut keep = serde_json::Map::new();
         if let Some((controller, secret)) = &self.identity {
@@ -893,6 +894,14 @@ impl Service {
         }
         if let Some(port) = self.raw_config.read().mixed_port.filter(|&p| p != 0) {
             keep.insert("mixed-port".into(), port.into());
+        }
+        // The platform's TUN, handed over at the start: the app that builds
+        // the input knows nothing of its descriptor.
+        let tun = self.raw_config.read().tun.clone();
+        if let Some(tun) = tun.filter(|t| t.file_descriptor.is_some()) {
+            if let Ok(tun) = serde_json::to_value(tun) {
+                keep.insert("tun".into(), tun);
+            }
         }
         Value::Object(keep)
     }

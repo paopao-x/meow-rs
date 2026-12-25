@@ -52,8 +52,14 @@ pub fn with_tun_fd(config_yaml: &str, fd: i32) -> anyhow::Result<String> {
 
 /// Runs the core until [`stop`] (blocks the calling thread: call it from a
 /// thread of its own). `home` holds caches, geodata and learnt records.
-/// `fd` < 0: no TUN (local proxy port only).
-pub fn run(home: &str, config_yaml: &str, fd: i32) -> anyhow::Result<()> {
+/// `fd` < 0: no TUN (local proxy port only). `ready` is called once, when
+/// the core listens and routes.
+pub fn run(
+    home: &str,
+    config_yaml: &str,
+    fd: i32,
+    ready: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<()> {
     let config = if fd >= 0 {
         with_tun_fd(config_yaml, fd)?
     } else {
@@ -75,7 +81,10 @@ pub fn run(home: &str, config_yaml: &str, fd: i32) -> anyhow::Result<()> {
         args,
         &LogTarget::Console,
         ShutdownSignal::Embedded(rx),
-        None,
+        Some(Box::new(move || {
+            ready();
+            Ok(())
+        })),
     );
     let mut c = cores().lock();
     if c.stop.as_ref().is_some_and(|(id, _)| *id == me) {

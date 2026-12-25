@@ -228,15 +228,35 @@ impl<T> Builder<T> {
         for (label, &id) in &self.labels {
             label_by_id[id as usize] = label;
         }
-        let nodes = &self.nodes;
+        // The first bytes of each label travel with the child: siblings are
+        // told apart without a walk node → label → bytes per comparison
+        // (`.com` alone has tens of thousands).
+        let mut keyed: Vec<(u64, u32, u32)> = Vec::new();
         for p in 0..n {
             let group = &mut children_old[run(p)];
-            group.sort_unstable_by(|&a, &b| {
-                let la = label_by_id[nodes[a as usize].label as usize].as_bytes();
-                let lb = label_by_id[nodes[b as usize].label as usize].as_bytes();
-                la.cmp(lb)
+            if group.len() < 2 {
+                continue;
+            }
+            keyed.clear();
+            keyed.extend(group.iter().map(|&child| {
+                let label = self.nodes[child as usize].label;
+                let bytes = label_by_id[label as usize].as_bytes();
+                let mut head = [0u8; 8];
+                let len = bytes.len().min(8);
+                head[..len].copy_from_slice(&bytes[..len]);
+                (u64::from_be_bytes(head), label, child)
+            }));
+            keyed.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0).then_with(|| {
+                    let (la, lb) = (label_by_id[a.1 as usize], label_by_id[b.1 as usize]);
+                    la.as_bytes().cmp(lb.as_bytes())
+                })
             });
+            for (slot, &(_, _, child)) in group.iter_mut().zip(&keyed) {
+                *slot = child;
+            }
         }
+        drop(keyed);
 
         // Breadth-first renumbering: every node's children become one
         // contiguous run, and runs appear in node order, so `first_child`

@@ -47,9 +47,7 @@ impl AsnIndex {
         let mut offset_cache: HashMap<usize, Option<u16>> = HashMap::new();
 
         for result in iter {
-            let Ok(lookup) = result else {
-                continue;
-            };
+            let lookup = result.map_err(|e| format!("invalid MMDB network: {e}"))?;
             let Some(offset) = lookup.offset() else {
                 continue;
             };

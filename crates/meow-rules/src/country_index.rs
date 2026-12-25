@@ -84,7 +84,7 @@ impl CountryIndex {
     /// Only referenced countries allocate retained IP ranges.
     pub fn from_bytes(bytes: &[u8], allowed: &HashSet<String>) -> Result<Self, String> {
         if crate::geodata_format::is_mmdb(bytes) {
-            crate::geodata_format::validate_country(bytes)?;
+            crate::geodata_format::is_country_mmdb(bytes)?;
             let reader = maxminddb::Reader::from_source(bytes).map_err(|e| e.to_string())?;
             Self::build(&reader, allowed)
         } else {
@@ -144,9 +144,7 @@ impl CountryIndex {
         let mut offset_cache: HashMap<usize, Option<u16>> = HashMap::new();
 
         for result in iter {
-            let Ok(lookup) = result else {
-                continue;
-            };
+            let lookup = result.map_err(|e| format!("invalid MMDB network: {e}"))?;
 
             // Networks with no data record can't drive any rule.
             let Some(offset) = lookup.offset() else {

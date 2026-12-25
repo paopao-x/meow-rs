@@ -421,25 +421,30 @@ pub fn discover_and_load_from(
 /// alternation will not compile (size limit), every pattern stays on its
 /// own. Invalid patterns are dropped either way.
 fn compile_any(patterns: Vec<String>) -> Vec<regex::Regex> {
-    let valid: Vec<String> = patterns
-        .into_iter()
-        .filter(|p| regex::Regex::new(p).is_ok())
-        .collect();
-    let (plain, flagged): (Vec<&String>, Vec<&String>) =
-        valid.iter().partition(|p| !p.contains("(?"));
+    let (plain, flagged): (Vec<String>, Vec<String>) =
+        patterns.into_iter().partition(|p| !p.contains("(?"));
     let mut out = Vec::new();
-    if plain.len() > 1 {
-        let joined = plain
-            .iter()
-            .map(|p| format!("(?:{p})"))
-            .collect::<Vec<_>>()
-            .join("|");
-        match regex::Regex::new(&joined) {
-            Ok(re) => out.push(re),
-            Err(_) => out.extend(plain.iter().filter_map(|p| regex::Regex::new(p).ok())),
+    let join = |patterns: &[String]| {
+        let all: Vec<String> = patterns.iter().map(|p| format!("(?:{p})")).collect();
+        regex::Regex::new(&all.join("|"))
+    };
+    // Together at once: compiling each one first only to know that it is
+    // valid costs as much again, so that waits for a set that will not
+    // compile.
+    match join(&plain) {
+        _ if plain.is_empty() => {}
+        Ok(re) => out.push(re),
+        Err(_) => {
+            let (valid, alone): (Vec<String>, Vec<regex::Regex>) = plain
+                .into_iter()
+                .filter_map(|p| regex::Regex::new(&p).ok().map(|re| (p, re)))
+                .unzip();
+            match join(&valid) {
+                _ if valid.is_empty() => {}
+                Ok(re) => out.push(re),
+                Err(_) => out.extend(alone),
+            }
         }
-    } else {
-        out.extend(plain.iter().filter_map(|p| regex::Regex::new(p).ok()));
     }
     out.extend(flagged.iter().filter_map(|p| regex::Regex::new(p).ok()));
     out

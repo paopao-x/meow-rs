@@ -93,6 +93,22 @@ pub fn run(op: &Op) -> i32 {
     code
 }
 
+/// [`answer`] for a core inside an app ([`meow_api::paopao::Runner::in_process`]).
+pub fn answer_inside(op: &str, input: &str) -> (Vec<u8>, i32) {
+    let op = match op {
+        "parse" => Op::Parse,
+        "build" => Op::Build,
+        "fetch" => Op::Fetch,
+        "refresh" => Op::Refresh,
+        "module" => Op::Module,
+        "apply" => Op::Apply,
+        "profile" => Op::Profile,
+        _ => return (br#"{"error":"unknown operation"}"#.to_vec(), EXIT_INVALID),
+    };
+    let (v, code) = answer(&op, input);
+    (v.to_string().into_bytes(), code)
+}
+
 /// The answer to `op` over `input` and its exit code.
 pub fn answer(op: &Op, input: &str) -> (Value, i32) {
     match op {
@@ -449,8 +465,9 @@ fn apply(input: &str) -> (Value, i32) {
     // The input may be from a start on other ports: the core stays where
     // it is.
     for (k, v) in req.keep {
-        if let Some(slot) = config.get_mut(&k) {
-            *slot = v;
+        // The TUN a platform handed over stays, whatever the build says.
+        if k == "tun" || config.contains_key(&k) {
+            config.insert(k, v);
         }
     }
     let config = Value::Object(config);

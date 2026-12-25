@@ -1795,7 +1795,11 @@ async fn run(
         .with_config_commits(config_commits.clone())
         .with_checkin(Arc::clone(&checkin))
         .with_checkin_web(start_checkin_web(&tunnel).await)
-        .with_paopao(meow_api::paopao::Runner::current_exe());
+        .with_paopao(meow_api::paopao::Runner::current_exe().or_else(|| {
+            Some(meow_api::paopao::Runner::in_process(
+                meow_app::paopao::answer_inside,
+            ))
+        }));
         // Bind eagerly like the DNS listener and the `listeners:` entries:
         // an `external-controller` failure is a hard startup error, not a
         // detached task that dies one log line deep (issue #641).

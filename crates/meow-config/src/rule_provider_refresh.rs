@@ -221,7 +221,8 @@ async fn refresh_loop(
     let mut delay = if needs_initial_fetch(&provider) {
         0
     } else {
-        interval_secs
+        // What a restart loaded from its cache is that old already.
+        provider.due_in_secs(interval_secs)
     };
     // An interval-zero legacy provider is never a supervised acquisition.
     if delay == 0 && !needs_initial_fetch(&provider) {
@@ -629,6 +630,47 @@ mod tests {
                 assert_eq!(source.requests.load(Ordering::SeqCst), 0);
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_counts_on_from_the_caches_age() {
+        let _clock = hold_clock();
+        let source = http_source().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cached = Some("payload:\n  - 'cached.example'\n");
+        drop(background_provider(
+            &source,
+            dir.path(),
+            86_400,
+            "domain",
+            cached,
+        ));
+        // Written 23 hours ago, then the core starts again.
+        fn age(dir: &std::path::Path, by: Duration) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                if e.path().is_dir() {
+                    age(&e.path(), by);
+                } else {
+                    let f = std::fs::File::options().write(true).open(e.path()).unwrap();
+                    f.set_modified(std::time::SystemTime::now() - by).unwrap();
+                }
+            }
+        }
+        age(dir.path(), Duration::from_secs(23 * 3600));
+        let provider = background_provider(&source, dir.path(), 86_400, "domain", None);
+        assert_eq!(provider.rule_count(), 1);
+        let due = provider.due_in_secs(86_400);
+        assert!((3500..=3600).contains(&due), "{due}");
+        // Long overdue: soon, not in the middle of the start.
+        age(dir.path(), Duration::from_secs(90 * 3600));
+        let provider = background_provider(&source, dir.path(), 86_400, "domain", None);
+        assert_eq!(provider.due_in_secs(86_400), 60);
+        let reg = Arc::new(RwLock::new(HashMap::from([("p".into(), provider)])));
+        let sup = RefreshSupervisor::default();
+        sup.reconcile(&reg);
+        advance(0).await;
+        advance(61).await;
+        wait_until(|| source.requests.load(Ordering::SeqCst) == 1).await;
     }
 
     #[tokio::test(start_paused = true)]
