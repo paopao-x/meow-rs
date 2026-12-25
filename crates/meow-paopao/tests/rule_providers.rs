@@ -430,3 +430,49 @@ fn hostile_and_long_provider_names_produce_bounded_distinct_local_cache_paths() 
     }
     assert_eq!(paths.len(), 2);
 }
+
+/// The two region rule sets PaoPao's panel writes into the profile (inline,
+/// domain behaviour): accepted, loaded, and matched before the lists that
+/// would send the same hosts elsewhere.
+#[test]
+fn inline_region_sets_come_before_the_general_lists() {
+    let mut profile: Value =
+        serde_json::from_str(include_str!("../defaults/routing-rules.json")).unwrap();
+    for (name, host, group) in [
+        ("paopao-china-only", "+.cdn.example", "policy:china"),
+        ("paopao-outside-china", "+.api.example", "policy:foreign"),
+    ] {
+        profile["ruleProviders"][name] =
+            json!({"type": "inline", "behavior": "domain", "payload": [host]});
+        for policy in profile["policies"].as_array_mut().unwrap() {
+            if policy["group"] == group {
+                let rules = policy["rules"].as_array_mut().unwrap();
+                rules.insert(0, format!("RULE-SET,{name},{group}").into());
+            }
+        }
+    }
+    let path = std::env::temp_dir().join(format!("paopao-regions-{}.json", std::process::id()));
+    std::fs::write(&path, profile.to_string()).unwrap();
+    let mut request = input(false);
+    request["runtime"]["rulesFile"] = path.to_string_lossy().into();
+    let out = built(&request);
+    std::fs::remove_file(&path).unwrap();
+    let rules: Vec<&str> = out["config"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let at = |start: &str| {
+        rules
+            .iter()
+            .position(|r| r.starts_with(start))
+            .unwrap_or_else(|| panic!("{start} missing"))
+    };
+    assert!(at("RULE-SET,paopao-outside-china,") < at("GEOSITE,geolocation-!cn,"));
+    assert!(at("RULE-SET,paopao-china-only,") < at("RULE-SET,geosite-cn,"));
+    assert_eq!(
+        out["config"]["rule-providers"]["paopao-china-only"]["payload"],
+        json!(["+.cdn.example"])
+    );
+}
