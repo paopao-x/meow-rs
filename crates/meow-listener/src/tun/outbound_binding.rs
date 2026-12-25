@@ -165,6 +165,8 @@ fn refresh_snapshot(balancer: Option<&Balancer>) -> Arc<RouteTable> {
     let changed = !Arc::ptr_eq(&before, &table);
     super::iface_dns::refresh(&table, changed);
     super::vpn_clients::refresh(&table, changed);
+    // On a phone the system routes other VPNs; there is nothing to step around.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if changed {
         super::vpn_bypass::table_read(&before, &table);
     }
