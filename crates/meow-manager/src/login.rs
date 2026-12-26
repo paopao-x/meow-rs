@@ -20,6 +20,8 @@ use std::sync::Arc;
 pub const MAC_LABEL: &str = "app.paopao.proxy.login";
 pub const LINUX_FILE: &str = "paopao-proxy.desktop";
 pub const WINDOWS_RUN: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const WINDOWS_APPROVED: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 pub const WINDOWS_VALUE: &str = "PaoPao Proxy";
 
 /// What starts at login: the tray program (macOS: its .app bundle) and
@@ -149,10 +151,15 @@ impl crate::LoginItem for OsLogin {
                     })
                 })
             }),
-            Os::Windows => self
-                .run
-                .out("reg", &["query", WINDOWS_RUN, "/v", WINDOWS_VALUE])
-                .is_some(),
+            Os::Windows => {
+                self.run
+                    .out("reg", &["query", WINDOWS_RUN, "/v", WINDOWS_VALUE])
+                    .is_some()
+                    && !self
+                        .run
+                        .out("reg", &["query", WINDOWS_APPROVED, "/v", WINDOWS_VALUE])
+                        .is_some_and(|t| switched_off(&t))
+            }
             Os::Other => false,
         }
     }
@@ -199,6 +206,11 @@ impl crate::LoginItem for OsLogin {
                         || !self.registered()
                 };
                 if done {
+                    // Task Manager's own switch, else the item stays off.
+                    self.run.ok(
+                        "reg",
+                        &["delete", WINDOWS_APPROVED, "/v", WINDOWS_VALUE, "/f"],
+                    );
                     Ok(())
                 } else {
                     Err("the login item could not be changed".into())
@@ -207,6 +219,15 @@ impl crate::LoginItem for OsLogin {
             _ => Err("no login items here".into()),
         }
     }
+}
+
+/// Task Manager's record of a startup item: an odd first byte is "disabled".
+fn switched_off(query: &str) -> bool {
+    query
+        .split_once("REG_BINARY")
+        .and_then(|(_, v)| v.trim().get(..2))
+        .and_then(|b| u8::from_str_radix(b, 16).ok())
+        .is_some_and(|b| b % 2 == 1)
 }
 
 fn xml(s: &str) -> String {
@@ -333,7 +354,7 @@ mod tests {
         l.set(true).unwrap();
         let calls = run.take();
         assert_eq!(
-            calls.last().unwrap(),
+            &calls[calls.len() - 2],
             &format!(
                 r#"reg add {WINDOWS_RUN} /v PaoPao Proxy /t REG_SZ /d "C:\Program Files\PaoPao\paopao-tray.exe" --data /home/u/.local/share/paopao-proxy /f"#
             )
@@ -343,10 +364,20 @@ mod tests {
             "PaoPao Proxy    REG_SZ    x",
         );
         assert!(l.registered());
+        // Switched off in Task Manager.
+        run.answer(
+            &format!("reg query {WINDOWS_APPROVED} /v PaoPao Proxy"),
+            "PaoPao Proxy    REG_BINARY    030000001234",
+        );
+        assert!(!l.registered());
+        run.take();
         l.set(false).unwrap();
         assert_eq!(
-            run.take().last().unwrap(),
-            &format!("reg delete {WINDOWS_RUN} /v PaoPao Proxy /f")
+            run.take(),
+            [
+                format!("reg delete {WINDOWS_RUN} /v PaoPao Proxy /f"),
+                format!("reg delete {WINDOWS_APPROVED} /v PaoPao Proxy /f"),
+            ]
         );
     }
 }
