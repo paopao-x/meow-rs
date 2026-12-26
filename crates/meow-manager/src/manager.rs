@@ -240,6 +240,12 @@ pub struct Manager {
     proxy_taken: bool,
     /// [`Manager::watch`]es in a row that found the proxy not ours.
     not_ours: u8,
+    /// The core was up at the last [`Manager::watch`].
+    was_up: bool,
+    /// [`Manager::watch`]es since the core ended by itself.
+    ended: Option<u8>,
+    /// When a core that ended was up again.
+    reopened: Option<std::time::Instant>,
     /// The running config's few keys ([`Manager::config`]), as last read,
     /// with the file's size and time then: read again only when it changed
     /// (status is asked every second; a config with its lines is MBs).
@@ -260,6 +266,13 @@ struct KeysRead {
 /// [`Manager::watch`]es in a row that must find the system proxy set by
 /// another program before 系统代理 goes off for it.
 const NOT_OURS_FOR: u8 = 2;
+
+/// [`Manager::watch`]es a core that ended is left to the app's window (it
+/// starts it with what it knows) before the manager starts it itself.
+const REOPEN_AFTER: u8 = 5;
+
+/// A core that ended is started again at most this often.
+const REOPEN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long the status's `can_tun` is taken as last asked.
 const CAN_TUN_FOR: std::time::Duration = std::time::Duration::from_secs(5);
@@ -314,6 +327,9 @@ impl Manager {
             proxy_on: false,
             proxy_taken: false,
             not_ours: 0,
+            was_up: false,
+            ended: None,
+            reopened: None,
             keys: std::cell::RefCell::new(None),
             can_tun_seen: None,
         }
@@ -840,11 +856,19 @@ impl Manager {
     /// at nothing; a proxy another program set (twice in a row, not a
     /// write half done) is left to it — the core keeps running, 系统代理
     /// goes off (kept so, the stored input too) and what was there before
-    /// PaoPao is not put back over theirs.
+    /// PaoPao is not put back over theirs. That core is started again when
+    /// no window does it, once in [`REOPEN_EVERY`].
     pub fn watch(&mut self) {
         // Poll even without 系统代理: the core can still own TUN/DNS.
         // DesktopCore performs pending cache cleanup after confirmed exit.
         let core_running = self.core.running();
+        if self.reopen_due(core_running) {
+            tracing::warn!("manager: the core ended by itself; started again");
+            if let Err(e) = self.start(None, None) {
+                tracing::warn!("manager: the core did not come back: {e:?}");
+            }
+            return;
+        }
         if !self.proxy_on {
             self.not_ours = 0;
             return;
@@ -876,6 +900,35 @@ impl Manager {
         let mut mirror = Map::new();
         mirror.insert("system_proxy".into(), false.into());
         self.mirror(&mirror);
+    }
+
+    /// Whether the manager starts the core that ended by itself now.
+    fn reopen_due(&mut self, running: bool) -> bool {
+        if running {
+            if self.ended.take().is_some() {
+                self.reopened = Some(std::time::Instant::now());
+            }
+            self.was_up = true;
+            return false;
+        }
+        let was_up = std::mem::take(&mut self.was_up);
+        if !self.saved.core {
+            self.ended = None;
+            return false;
+        }
+        if was_up && self.reopened.is_none_or(|t| t.elapsed() > REOPEN_EVERY) {
+            self.ended = Some(0);
+        }
+        let Some(n) = self.ended.as_mut() else {
+            return false;
+        };
+        *n += 1;
+        if *n < REOPEN_AFTER {
+            return false;
+        }
+        self.ended = None;
+        self.reopened = Some(std::time::Instant::now());
+        true
     }
 
     /// The manager ends (the OS stops it): the proxy put back, the core
@@ -1537,6 +1590,43 @@ pub(crate) mod tests {
             before + 1
         );
         assert!(rig.proxy.take().is_empty());
+    }
+
+    #[test]
+    fn a_core_that_ends_by_itself_is_started_again_once() {
+        let rig = Rig::new();
+        let mut m = rig.manager();
+        m.start(Some(rig.run()), Some(true)).unwrap();
+        m.watch();
+        *rig.up.lock().unwrap() = false;
+        rig.core.take();
+        rig.proxy.take();
+        // Left to the window at first, the proxy off meanwhile.
+        for _ in 1..REOPEN_AFTER {
+            m.watch();
+        }
+        assert!(rig.core.take().is_empty());
+        assert_eq!(rig.proxy.take(), ["proxy off"]);
+        m.watch();
+        assert!(rig.core.take()[0].starts_with("start"));
+        assert_eq!(rig.proxy.take(), ["proxy on 7890"]);
+        // It ends again soon: left off.
+        m.watch();
+        *rig.up.lock().unwrap() = false;
+        for _ in 0..3 * REOPEN_AFTER {
+            m.watch();
+        }
+        assert!(rig.core.take().is_empty());
+        // Switched off is not ended by itself.
+        let mut m = rig.manager();
+        m.start(Some(rig.run()), Some(true)).unwrap();
+        m.watch();
+        m.stop();
+        rig.core.take();
+        for _ in 0..3 * REOPEN_AFTER {
+            m.watch();
+        }
+        assert!(rig.core.take().is_empty());
     }
 
     #[test]
