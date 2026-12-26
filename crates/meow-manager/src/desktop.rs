@@ -51,6 +51,25 @@ fn helper_core() -> Option<PathBuf> {
     None
 }
 
+/// The privileged helper itself (beside the folder of [`helper_core`]).
+fn helper_program() -> Option<PathBuf> {
+    let core = helper_core()?;
+    Some(core.parent()?.parent()?.join(core.file_name()?))
+}
+
+/// Both files hold the same bytes; one that cannot be read tells nothing.
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    let len = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
+    match (len(a), len(b)) {
+        (Some(x), Some(y)) if x != y => false,
+        (Some(_), Some(_)) => match (std::fs::read(a), std::fs::read(b)) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
 /// The manager's API: where it listens (`{port, token, pid}`).
 pub fn token_file(data: &Path) -> PathBuf {
     data.join("manager-api.json")
@@ -137,6 +156,21 @@ impl HelperClient {
         None
     }
 
+    /// Whether it would run the app's core at `meow`: one that is not
+    /// signed only takes a core that is byte for byte itself (`program`),
+    /// which an update of the app ends until it is authorized again.
+    /// Unknown counts as yes: a start says what is wrong.
+    fn takes(&self, meow: &Path, program: Option<&Path>) -> bool {
+        if program.is_none_or(|p| same_bytes(meow, p)) {
+            return true;
+        }
+        let Some(v) = self.call(&json!({"op": "status"}), Duration::from_secs(2)) else {
+            return true;
+        };
+        // Before version 2 it ran its own copy whatever the app has.
+        v["version"].as_u64().is_none_or(|n| n < 2) || v["signed"] != false
+    }
+
     /// Whether there is a helper to ask: its socket is there (Windows: its
     /// pipe can be opened, or is busy answering another).
     #[cfg(not(windows))]
@@ -173,6 +207,7 @@ pub struct DesktopCore {
     meow: PathBuf,
     data: PathBuf,
     helper: Option<HelperClient>,
+    helper_program: Option<PathBuf>,
     child: Option<Child>,
     /// A core of an earlier tray found running (its pid), not our child.
     adopted: Option<u32>,
@@ -234,6 +269,7 @@ impl DesktopCore {
             meow,
             data,
             helper: helper.map(|socket| HelperClient { socket }),
+            helper_program: helper_program(),
             child: None,
             adopted: None,
             on_helper: false,
@@ -652,7 +688,11 @@ impl Core for DesktopCore {
         let helper = self
             .helper
             .as_ref()
-            .is_some_and(|h| tun || h.installed());
+            .is_some_and(|h| {
+                tun || h.installed() && h.takes(&self.meow, self.helper_program.as_deref())
+            });
+        // One that does not take the app's core any more must not keep
+        // 代理 from running: the user's own core meanwhile.
         Some(if helper {
             self.helper_run()
         } else {
@@ -1285,6 +1325,42 @@ mod tests {
         assert_ne!(core.place(true), core.place(false));
         std::fs::write(&path, "").unwrap();
         assert_eq!(core.place(true), core.place(false));
+    }
+
+    /// An unsigned helper refuses the core of an updated app: without
+    /// 虚拟网卡 the core is the user's own then.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_refuses_the_new_core_is_left_out() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        for (signed, same, on_helper) in [
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("helper.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            std::thread::spawn(move || {
+                for s in listener.incoming() {
+                    let Ok(mut s) = s else { return };
+                    let mut line = String::new();
+                    let _ = BufReader::new(&s).read_line(&mut line);
+                    let _ = writeln!(
+                        s,
+                        "{}",
+                        json!({"ok": true, "running": false, "version": 3, "signed": signed})
+                    );
+                }
+            });
+            let meow = dir.path().join("meow");
+            let program = dir.path().join("helper");
+            std::fs::write(&meow, "new").unwrap();
+            std::fs::write(&program, if same { "new" } else { "old" }).unwrap();
+            let mut core = DesktopCore::new(meow, dir.path().into(), Some(path));
+            core.helper_program = Some(program);
+            assert_eq!(core.place(false) == core.place(true), on_helper);
+        }
     }
 
     #[test]
